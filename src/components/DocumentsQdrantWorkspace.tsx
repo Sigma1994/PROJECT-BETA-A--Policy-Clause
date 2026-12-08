@@ -114,6 +114,12 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
 
       if (apiRes.ok) {
         const data = (await apiRes.json()) as DocumentsListResponse;
+        for (const fd of fsDocs) {
+          const fp = `${fd.status}|${fd.qdrantSync}|${fd.chunkCount}|${fd.stagesCompleted.length}`;
+          if (!syncedStateRef.current.has(fd.docId)) {
+            syncedStateRef.current.set(fd.docId, fp);
+          }
+        }
         const apiIds = new Set(data.documents.map((d) => d.docId));
         const mergedDocs = [
           ...data.documents,
@@ -337,10 +343,25 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
         error?: string;
       }>(res);
       if (!parsed.ok || !parsed.data) {
-        setActionMessage({
-          type: 'warn',
-          text: parsed.errorText || 'Failed to delete document.',
-        });
+        if (res.status === 404 && !doc.isBuiltIn) {
+          await deleteDocumentFromFirestore(doc.docId).catch(() => {});
+          syncedStateRef.current.delete(doc.docId);
+          setActionMessage({
+            type: 'ok',
+            text: `Removed historical record "${doc.docTitle}" from Firestore.`,
+          });
+          if (selectedDocId === doc.docId) {
+            setSelectedDocId(null);
+            setSelectedDetail(null);
+          }
+          await fetchDocuments();
+          onCorpusChanged();
+        } else {
+          setActionMessage({
+            type: 'warn',
+            text: parsed.errorText || 'Failed to delete document.',
+          });
+        }
       } else {
         if (!doc.isBuiltIn) {
           void deleteDocumentFromFirestore(doc.docId).catch(() => {});
@@ -426,6 +447,10 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
   };
 
   const docs = docsData?.documents ?? [];
+  const selectedSummaryDoc =
+    docs.find((d) => d.docId === selectedDocId) ?? null;
+  const activeDetailDoc = selectedDetail?.document ?? selectedSummaryDoc;
+  const activeDetailChunks = selectedDetail?.chunks ?? [];
 
   return (
     <div className="flex-1 grid grid-cols-1 xl:grid-cols-12 min-h-0">
@@ -809,31 +834,31 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
               sync status, and extracted policy clauses.
             </p>
           </div>
-        ) : loadingDetail && !selectedDetail ? (
+        ) : loadingDetail && !activeDetailDoc ? (
           <div className="py-10 text-center text-xs text-slate-500">
             Loading processing trace...
           </div>
-        ) : selectedDetail ? (
+        ) : activeDetailDoc ? (
           <>
             {/* Processing Status Timeline */}
             <section className="border border-[#E2E8F0] rounded-lg p-4 space-y-3">
               <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-100">
                 <div className="min-w-0">
                   <div className="text-[11px] font-mono text-slate-500">
-                    {selectedDetail.document.docId}
+                    {activeDetailDoc.docId}
                   </div>
                   <h3 className="text-sm font-semibold text-[#0F172A] truncate">
-                    {selectedDetail.document.docTitle}
+                    {activeDetailDoc.docTitle}
                   </h3>
                   <div className="mt-0.5 text-[11px] text-slate-500 font-mono tabular-nums">
-                    {selectedDetail.document.pageCount} pages ·{' '}
-                    {selectedDetail.document.chunkCount} chunks ·{' '}
-                    {selectedDetail.document.charCount.toLocaleString()} chars ·{' '}
-                    {selectedDetail.document.processingMs} ms
+                    {activeDetailDoc.pageCount} pages ·{' '}
+                    {activeDetailDoc.chunkCount} chunks ·{' '}
+                    {activeDetailDoc.charCount.toLocaleString()} chars ·{' '}
+                    {activeDetailDoc.processingMs} ms
                   </div>
                 </div>
 
-                {renderStatusBadge(selectedDetail.document.status)}
+                {renderStatusBadge(activeDetailDoc.status)}
               </div>
 
               <div className="space-y-2.5">
@@ -841,7 +866,7 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
                   Document Processing Pipeline Check
                 </div>
                 <ol className="space-y-2">
-                  {selectedDetail.document.stagesCompleted.map((st, idx) => (
+                  {activeDetailDoc.stagesCompleted.map((st, idx) => (
                     <li
                       key={`${st.stage}-${idx}`}
                       className="border border-slate-200 rounded-md p-2.5 bg-[#F8FAFC]/60 text-xs"
@@ -863,13 +888,13 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
                 </ol>
               </div>
 
-              {selectedDetail.document.status === 'INDEXED' && (
+              {activeDetailDoc.status === 'INDEXED' && (
                 <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
                   <button
                     type="button"
                     onClick={() =>
                       onSearchUploadedDoc(
-                        `Summarize key coverage rules and limits in ${selectedDetail.document.docTitle}`
+                        `Summarize key coverage rules and limits in ${activeDetailDoc.docTitle}`
                       )
                     }
                     className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4F46E5] hover:text-indigo-700 cursor-pointer"
@@ -885,36 +910,43 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
             <section className="space-y-2.5">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold text-[#0F172A]">
-                  Extracted Policy Chunks ({selectedDetail.chunks.length})
+                  Extracted Policy Chunks ({activeDetailChunks.length})
                 </span>
                 <span className="text-[11px] text-slate-500">
-                  {selectedDetail.document.docType}
+                  {activeDetailDoc.docType}
                 </span>
               </div>
 
-              <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
-                {selectedDetail.chunks.map((chunk) => (
-                  <article
-                    key={chunk.chunkId}
-                    className="border border-[#E2E8F0] rounded-md p-3.5 text-xs space-y-1.5 bg-white"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
-                      <span className="font-mono font-semibold text-[#4F46E5] tabular-nums">
-                        {chunk.chunkId}
-                      </span>
-                      <span className="tabular-nums">
-                        {chunk.sectionRef} · Page {chunk.page}
-                      </span>
-                    </div>
-                    <p className="text-slate-700 leading-relaxed">{chunk.text}</p>
-                    {chunk.keyTerms.length > 0 && (
-                      <div className="text-[11px] font-mono text-slate-500 truncate">
-                        Terms: {chunk.keyTerms.join(', ')}
+              {activeDetailChunks.length === 0 ? (
+                <div className="border border-dashed border-slate-200 rounded-md p-4 text-xs text-slate-500 leading-relaxed">
+                  Metadata restored from Firestore history. Re-upload this file or enable
+                  Qdrant Cloud sync if chunks were only held in temporary server memory.
+                </div>
+              ) : (
+                <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
+                  {activeDetailChunks.map((chunk) => (
+                    <article
+                      key={chunk.chunkId}
+                      className="border border-[#E2E8F0] rounded-md p-3.5 text-xs space-y-1.5 bg-white"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                        <span className="font-mono font-semibold text-[#4F46E5] tabular-nums">
+                          {chunk.chunkId}
+                        </span>
+                        <span className="tabular-nums">
+                          {chunk.sectionRef} · Page {chunk.page}
+                        </span>
                       </div>
-                    )}
-                  </article>
-                ))}
-              </div>
+                      <p className="text-slate-700 leading-relaxed">{chunk.text}</p>
+                      {chunk.keyTerms.length > 0 && (
+                        <div className="text-[11px] font-mono text-slate-500 truncate">
+                          Terms: {chunk.keyTerms.join(', ')}
+                        </div>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              )}
             </section>
           </>
         ) : null}

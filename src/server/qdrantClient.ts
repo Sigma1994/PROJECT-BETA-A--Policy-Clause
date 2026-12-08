@@ -724,10 +724,13 @@ export async function searchQdrantDirect(
 
   const must: Record<string, unknown>[] = [
     {
-      should: orgValues.map((val) => ({
-        key: 'org_id',
-        match: { value: val },
-      })),
+      should: [
+        ...orgValues.map((val) => ({
+          key: 'org_id',
+          match: { value: val },
+        })),
+        { is_empty: { key: 'org_id' } },
+      ],
     },
   ];
   if (docTypeFilter !== 'ALL') {

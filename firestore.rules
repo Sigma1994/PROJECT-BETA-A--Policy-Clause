@@ -40,7 +40,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'orgId', 'role', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'orgId', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'orgId', 'role', 'recentQueries', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.uid == userId
         && data.uid == request.auth.uid
@@ -49,6 +49,15 @@ service cloud.firestore {
         && isValidId(data.orgId)
         && data.orgId == request.auth.uid
         && data.role in ['member', 'admin']
+        && (!('recentQueries' in data) || (
+          data.recentQueries is list
+          && data.recentQueries.size() <= 6
+          && (data.recentQueries.size() == 0 || (
+            data.recentQueries[0] is string
+            && data.recentQueries[0].size() >= 1
+            && data.recentQueries[0].size() <= 500
+          ))
+        ))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -113,7 +122,11 @@ service cloud.firestore {
           isAdmin() ||
           (isOwner(userId)
             && incoming().role == existing().role
-            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']))
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']) ||
+              incoming().diff(existing()).affectedKeys().hasOnly(['recentQueries', 'updatedAt']) ||
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'recentQueries', 'updatedAt'])
+            ))
         );
 
       allow delete: if isAdmin() && isValidId(userId);

@@ -33,6 +33,7 @@ interface WorkspaceSidebarProps {
   countsByDocType: Record<Exclude<DocTypeFilter, 'ALL'>, number>;
   recentQueries: string[];
   activeQuery: string;
+  accountLabel?: string;
   onSelectRecent: (q: string) => void;
   onClearRecent: () => void;
   mobileOpen: boolean;
@@ -84,6 +85,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   countsByDocType,
   recentQueries,
   activeQuery,
+  accountLabel,
   onSelectRecent,
   onClearRecent,
   mobileOpen,
@@ -301,28 +303,33 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
           </section>
         )}
 
-        {/* Recent Checks History (localStorage) */}
+        {/* Recent Checks History (Personalized per Signed-In Account) */}
         <section>
           <div className="px-2 mb-2 flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-400 tracking-wide">
-            <span className="inline-flex items-center gap-1.5">
-              <History className="w-3 h-3" />
-              <span>Recent Checks</span>
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <History className="w-3 h-3 shrink-0" />
+              <span className="truncate">Recent Checks</span>
             </span>
             {recentQueries.length > 0 && (
               <button
                 type="button"
                 onClick={onClearRecent}
-                title="Clear recent history"
-                className="text-slate-500 hover:text-slate-200 p-0.5 cursor-pointer"
+                title="Clear your recent checks"
+                className="text-slate-500 hover:text-slate-200 p-0.5 cursor-pointer shrink-0"
               >
                 <Trash2 className="w-3 h-3" />
               </button>
             )}
           </div>
+          {accountLabel && (
+            <div className="px-2 mb-1.5 text-[10px] text-slate-500 truncate" title={`Synced to ${accountLabel}`}>
+              Saved for {accountLabel}
+            </div>
+          )}
 
           {recentQueries.length === 0 ? (
             <p className="px-3 text-[11px] text-slate-500">
-              Submitted checks will appear here for quick re-inspection.
+              Checks you run while signed in will appear here.
             </p>
           ) : (
             <div className="space-y-0.5">

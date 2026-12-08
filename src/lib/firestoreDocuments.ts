@@ -21,6 +21,21 @@ function sanitizeId(raw: string): string {
   return cleaned || 'unknown';
 }
 
+export function sanitizeRecentQueries(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of input) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().slice(0, 500);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
 export async function syncUserProfileToFirestore(user: User): Promise<void> {
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
@@ -40,6 +55,7 @@ export async function syncUserProfileToFirestore(user: User): Promise<void> {
         displayName,
         orgId: user.uid,
         role: 'member',
+        recentQueries: [],
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -47,6 +63,59 @@ export async function syncUserProfileToFirestore(user: User): Promise<void> {
       await updateDoc(ref, {
         displayName,
         email,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function getUserRecentQueriesFromFirestore(
+  uid: string
+): Promise<string[]> {
+  const path = `users/${uid}`;
+  const ref = doc(db, 'users', uid);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return [];
+    const data = snap.data() as Record<string, unknown>;
+    return sanitizeRecentQueries(data.recentQueries);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveUserRecentQueriesToFirestore(
+  user: User,
+  queries: string[]
+): Promise<void> {
+  const path = `users/${user.uid}`;
+  const ref = doc(db, 'users', user.uid);
+  const cleaned = sanitizeRecentQueries(queries);
+  const displayName = (
+    user.displayName?.trim() ||
+    user.email?.split('@')[0] ||
+    'Claims Reviewer'
+  ).slice(0, 120);
+  const email = (user.email || 'user@example.com').slice(0, 254);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid: user.uid,
+        email,
+        displayName,
+        orgId: user.uid,
+        role: 'member',
+        recentQueries: cleaned,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        recentQueries: cleaned,
         updatedAt: serverTimestamp(),
       });
     }

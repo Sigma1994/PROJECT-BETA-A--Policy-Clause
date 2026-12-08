@@ -33,6 +33,11 @@ import {
 } from './components/WorkspaceSidebar';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import {
+  getUserRecentQueriesFromFirestore,
+  sanitizeRecentQueries,
+  saveUserRecentQueriesToFirestore,
+} from './lib/firestoreDocuments';
 import type {
   ClauseCategory,
   DocTypeFilter,
@@ -78,7 +83,8 @@ const TOPIC_LABELS: Record<ClauseCategory, string> = {
   Subrogation: 'Subrogation',
 };
 
-const RECENT_STORAGE_KEY = 'policyclause_recent_checks_v1';
+const getRecentStorageKey = (uid: string) =>
+  `policyclause_recent_checks_v2_${uid}`;
 const ABOUT_STORAGE_KEY = 'policyclause_about_content_v1';
 
 type InspectorTab = 'CHUNKS' | 'EVAL' | 'COLAB';
@@ -124,20 +130,7 @@ function AppShell() {
   const [categoryFilter, setCategoryFilter] = useState<ClauseCategory>('ALL');
   const [mode, setMode] = useState<RetrievalMode>('HYBRID');
 
-  const [recentQueries, setRecentQueries] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem(RECENT_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          return parsed.filter((x): x is string => typeof x === 'string').slice(0, 6);
-        }
-      }
-    } catch {
-      // Ignore storage access errors
-    }
-    return [END_USER_SAMPLES[0]];
-  });
+  const [recentQueries, setRecentQueries] = useState<string[]>([]);
 
   const [searchResult, setSearchResult] = useState<SearchResponse | null>(null);
   const [searchLoading, setSearchLoading] = useState<boolean>(true);
@@ -164,19 +157,86 @@ function AppShell() {
   const [evalLoading, setEvalLoading] = useState<boolean>(false);
   const [evalError, setEvalError] = useState<string | null>(null);
 
-  const recordRecentQuery = useCallback((q: string) => {
-    const clean = q.trim();
-    if (!clean) return;
-    setRecentQueries((prev) => {
-      const next = [clean, ...prev.filter((item) => item !== clean)].slice(0, 6);
-      try {
-        localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Ignore storage write errors
+  const prevUidRef = useRef<string | null>(null);
+
+  // Load recent checks personalized to the active signed-in account and clear stale session state on account change
+  useEffect(() => {
+    if (!authReady) return;
+    if (!user) {
+      prevUidRef.current = null;
+      setRecentQueries([]);
+      setSearchResult(null);
+      setSearchError(null);
+      setSearchLoading(false);
+      setPinnedChunks([]);
+      setActiveCitation(null);
+      setEvalData(null);
+      setEvalError(null);
+      setQdrantStatus(null);
+      return;
+    }
+
+    if (prevUidRef.current && prevUidRef.current !== user.uid) {
+      setSearchResult(null);
+      setSearchError(null);
+      setPinnedChunks([]);
+      setActiveCitation(null);
+      setEvalData(null);
+      setEvalError(null);
+      setQdrantStatus(null);
+    }
+    prevUidRef.current = user.uid;
+
+    let cancelled = false;
+    const storageKey = getRecentStorageKey(user.uid);
+    try {
+      const cached = localStorage.getItem(storageKey);
+      if (cached) {
+        setRecentQueries(sanitizeRecentQueries(JSON.parse(cached)));
+      } else {
+        setRecentQueries([]);
       }
-      return next;
-    });
-  }, []);
+    } catch {
+      setRecentQueries([]);
+    }
+
+    void getUserRecentQueriesFromFirestore(user.uid)
+      .then((remote) => {
+        if (cancelled) return;
+        setRecentQueries(remote);
+        try {
+          localStorage.setItem(storageKey, JSON.stringify(remote));
+        } catch {
+          // Ignore storage write errors
+        }
+      })
+      .catch(() => {
+        // Keep per-account local fallback if Firestore is temporarily unreachable
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user]);
+
+  const recordRecentQuery = useCallback(
+    (q: string) => {
+      if (!user) return;
+      const clean = q.trim().slice(0, 500);
+      if (!clean) return;
+      setRecentQueries((prev) => {
+        const next = sanitizeRecentQueries([clean, ...prev]);
+        try {
+          localStorage.setItem(getRecentStorageKey(user.uid), JSON.stringify(next));
+        } catch {
+          // Ignore storage write errors
+        }
+        void saveUserRecentQueriesToFirestore(user, next).catch(() => {});
+        return next;
+      });
+    },
+    [user]
+  );
 
   const fetchQdrantStatus = useCallback(
     async (probe = false) => {
@@ -484,14 +544,16 @@ function AppShell() {
           countsByDocType={countsByDocType}
           recentQueries={recentQueries}
           activeQuery={submittedQuery}
+          accountLabel={user.displayName || user.email || undefined}
           onSelectRecent={handleSelectPrompt}
           onClearRecent={() => {
             setRecentQueries([]);
             try {
-              localStorage.removeItem(RECENT_STORAGE_KEY);
+              localStorage.removeItem(getRecentStorageKey(user.uid));
             } catch {
               // Ignore
             }
+            void saveUserRecentQueriesToFirestore(user, []).catch(() => {});
           }}
           mobileOpen={mobileNavOpen}
           onCloseMobile={() => setMobileNavOpen(false)}

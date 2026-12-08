@@ -165,16 +165,40 @@ async function extractPagesFromInput(params: {
   }
 
   if (fileType === 'CSV') {
+    const parseCsvLine = (line: string): string[] => {
+      const cells: string[] = [];
+      let current = '';
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+          if (inQuotes && line[i + 1] === '"') {
+            current += '"';
+            i++;
+          } else {
+            inQuotes = !inQuotes;
+          }
+        } else if (ch === ',' && !inQuotes) {
+          cells.push(current.trim());
+          current = '';
+        } else {
+          current += ch;
+        }
+      }
+      cells.push(current.trim());
+      return cells;
+    };
+
     const lines = decoded
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
     if (lines.length >= 2) {
-      const headers = lines[0].split(',').map((h) => h.trim().replace(/^"|"$/g, ''));
+      const headers = parseCsvLine(lines[0]);
       const blocks: string[] = [];
       for (let i = 1; i < lines.length; i += 4) {
         const group = lines.slice(i, i + 4).map((row) => {
-          const cols = row.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+          const cols = parseCsvLine(row);
           return cols
             .map((val, idx) => `${headers[idx] || `Col ${idx + 1}`}: ${val}`)
             .join(' | ');
@@ -585,10 +609,13 @@ export async function listDocumentsWithCounts(orgId: string) {
   };
 }
 
-export function getDocumentDetail(
+export async function getDocumentDetail(
   docId: string,
   orgId: string
-): DocumentDetailResponse | null {
+): Promise<DocumentDetailResponse | null> {
+  if (!DOCUMENTS_MAP.has(docId)) {
+    await hydrateDocumentsFromQdrantForTenant(orgId);
+  }
   const doc = DOCUMENTS_MAP.get(docId);
   if (!doc || !isDocVisibleToOrg(doc, orgId)) return null;
   const chunks = getChunksForDocument(docId, orgId);
@@ -604,6 +631,9 @@ export async function deleteDocumentById(
   removedChunks: number;
   qdrantMessage: string;
 }> {
+  if (!DOCUMENTS_MAP.has(docId)) {
+    await hydrateDocumentsFromQdrantForTenant(orgId);
+  }
   const doc = DOCUMENTS_MAP.get(docId);
   if (!doc) {
     return { deleted: false, removedChunks: 0, qdrantMessage: 'Document not found.' };

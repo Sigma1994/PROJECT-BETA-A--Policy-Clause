@@ -32,6 +32,10 @@
           "type": "string",
           "enum": ["member", "admin"]
         },
+        "recentQueries": {
+          "type": "array",
+          "description": "Personalized list of up to 6 recent policy queries for the signed-in account"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

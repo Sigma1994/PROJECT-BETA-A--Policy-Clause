@@ -168,6 +168,7 @@ const searchLimiter = rateLimit({
   max: 60,
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { xForwardedForHeader: false },
   keyGenerator: (req) => (req as AuthRequest).user?.uid || 'anon',
   message: { error: 'Search rate limit exceeded (60/min). Please retry shortly.' },
 });
@@ -177,12 +178,14 @@ const uploadLimiter = rateLimit({
   max: 15,
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { xForwardedForHeader: false },
   keyGenerator: (req) => (req as AuthRequest).user?.uid || 'anon',
   message: { error: 'Document upload rate limit exceeded (15/min). Please wait before uploading again.' },
 });
 
 async function createApp() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '5mb' }));
 
   // -----------------------------------------------------------------------
@@ -203,9 +206,9 @@ async function createApp() {
     return res.json(data);
   });
 
-  app.get('/api/documents/:docId', requireAuth, (req: AuthRequest, res: Response) => {
+  app.get('/api/documents/:docId', requireAuth, async (req: AuthRequest, res: Response) => {
     const orgId = req.user?.orgId || req.user!.uid;
-    const detail = getDocumentDetail(String(req.params.docId || ''), orgId);
+    const detail = await getDocumentDetail(String(req.params.docId || ''), orgId);
     if (!detail) {
       return res.status(404).json({ error: 'Document not found.' });
     }
@@ -235,7 +238,12 @@ async function createApp() {
             ? body.docTitle.trim().slice(0, 180)
             : fileName;
 
-        const rawFileType = String(body.fileType ?? 'TXT').toUpperCase();
+        const inferredExt = uploadedFile?.originalname
+          ? path.extname(uploadedFile.originalname).replace('.', '').toUpperCase()
+          : '';
+        const rawFileType = String(
+          body.fileType ?? (inferredExt || (uploadedFile?.mimetype === 'application/pdf' ? 'PDF' : 'TXT'))
+        ).toUpperCase();
         const allowedTypes = new Set(['PDF', 'TXT', 'MD', 'CSV', 'JSON', 'PASTE']);
         const fileType = (
           allowedTypes.has(rawFileType) ? rawFileType : 'TXT'
@@ -648,12 +656,15 @@ async function createApp() {
       if (!req.path.startsWith('/api')) {
         return next(err);
       }
-      const e = err as { type?: string; code?: string; status?: number; message?: string };
+      const e = err as { name?: string; type?: string; code?: string; status?: number; message?: string };
       if (e?.type === 'entity.too.large' || e?.code === 'LIMIT_FILE_SIZE' || e?.status === 413) {
         return res.status(413).json({
           error:
             'Uploaded file exceeds the 25 MB server limit. Split the PDF or upload text clauses directly.',
         });
+      }
+      if (e?.name === 'MulterError') {
+        return res.status(400).json({ error: e.message || 'Invalid multipart file upload.' });
       }
       if (e instanceof SyntaxError || e?.status === 400) {
         return res.status(400).json({ error: 'Invalid JSON request payload.' });
