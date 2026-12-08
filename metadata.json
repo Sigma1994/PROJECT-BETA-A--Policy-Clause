@@ -1,0 +1,6 @@
+{
+  "name": "PolicyClause Hybrid RAG — Claims & Coverage Search Workbench",
+  "description": "Citation-grounded insurance policy and claims adjudication search workbench comparing Hybrid Dense + Sparse BM25 + RRF retrieval against dense-only and sparse-only pipelines with Recall@K evaluation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
