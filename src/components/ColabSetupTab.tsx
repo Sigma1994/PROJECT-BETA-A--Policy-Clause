@@ -46,7 +46,7 @@ if not client.collection_exists(COLLECTION):
             "bm25": models.SparseVectorParams(modifier=models.Modifier.IDF)
         },
     )
-for field in ["doc_type", "clause_category", "plan_tier", "section_ref"]:
+for field in ["doc_id", "doc_type", "clause_category", "plan_tier", "section_ref"]:
     client.create_payload_index(COLLECTION, field, models.PayloadSchemaType.KEYWORD)`,
   },
   {
@@ -279,31 +279,66 @@ export const ColabSetupTab: React.FC<ColabSetupTabProps> = ({
 
   return (
     <div className="space-y-3.5">
-      {/* Live Qdrant Server Connection Card */}
-      <div className="bg-white border border-[#E2E8F0] rounded-xl p-4 space-y-3">
+      {/* Option A: Direct Qdrant Cloud Connection Card */}
+      <div className="bg-white border border-[#E2E8F0] rounded-lg p-4 space-y-3">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <h3 className="text-sm font-semibold text-[#0F172A]">
-              Live Qdrant Backend Bridge (40% Offloaded Stack)
+              Qdrant Cloud Vector DB (Direct Server Connection)
             </h3>
             <p className="mt-1 text-xs text-slate-600 leading-relaxed">
               {qdrantStatus?.statusMessage ??
-                'Checking server QDRANT_BACKEND_URL configuration...'}
+                'Checking server QDRANT_URL / QDRANT_BACKEND_URL configuration...'}
             </p>
+            {qdrantStatus?.mode === 'QDRANT_CLOUD_REST' && qdrantStatus.reachable && (
+              <p className="mt-1 text-[11px] font-mono text-[#059669] tabular-nums">
+                Collection: {qdrantStatus.collectionName} · Points:{' '}
+                {qdrantStatus.pointsCount ?? 0} · Status:{' '}
+                {qdrantStatus.collectionStatus ?? 'green'}
+              </p>
+            )}
           </div>
           <button
             type="button"
             onClick={onProbeQdrant}
             disabled={probing}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${probing ? 'animate-spin' : ''}`} />
-            <span>{probing ? 'Probing...' : 'Probe /health'}</span>
+            <span>{probing ? 'Checking...' : 'Check Qdrant'}</span>
           </button>
         </div>
 
-        {/* Stack Selector: FastEmbed Direct vs LlamaIndex Hybrid */}
-        <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg w-fit">
+        <div className="rounded-md bg-[#F8FAFC] border border-slate-200/80 p-3 text-xs text-slate-700 space-y-1">
+          <div className="font-semibold text-[#0F172A]">
+            Option A · Always-On Setup (Inside or Outside AI Studio):
+          </div>
+          <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-slate-600">
+            <li>
+              Create a free cluster in Qdrant Cloud and copy your{' '}
+              <span className="font-mono">QDRANT_URL</span> and{' '}
+              <span className="font-mono">QDRANT_API_KEY</span>.
+            </li>
+            <li>
+              <strong>Inside AI Studio:</strong> add both values to <strong>Secrets</strong>.{' '}
+              <strong>Outside AI Studio</strong> (local Node, Docker, Render, Railway, Cloud Run):
+              copy <span className="font-mono">.env.example</span> to{' '}
+              <span className="font-mono">.env</span> (auto-loaded by the server) or set them in
+              your host&apos;s environment variables.
+            </li>
+            <li>
+              Start or restart the server, then open <strong>Documents &amp; Qdrant DB</strong> to
+              sync the corpus or upload PDFs directly to Qdrant Cloud.
+            </li>
+          </ol>
+        </div>
+
+        {/* Optional Python / Colab Stack Selector */}
+        <div className="pt-1 flex items-center justify-between flex-wrap gap-2">
+          <span className="text-[11px] font-medium text-slate-500">
+            Optional Colab Batch Notebooks:
+          </span>
+          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-md w-fit">
           <button
             type="button"
             onClick={() => setStack('FASTEMBED')}
@@ -326,6 +361,7 @@ export const ColabSetupTab: React.FC<ColabSetupTabProps> = ({
           >
             LlamaIndex + Qdrant Hybrid
           </button>
+          </div>
         </div>
       </div>
 

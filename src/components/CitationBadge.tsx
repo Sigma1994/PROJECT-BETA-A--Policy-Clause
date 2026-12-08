@@ -54,26 +54,26 @@ export const CitationBadge: React.FC<CitationBadgeProps> = ({
       </button>
 
       {peekOpen && chunkData && (
-        <div
+        <span
           role="tooltip"
           className="hidden sm:block absolute left-1/2 -translate-x-1/2 bottom-full mb-2 w-80 z-40 rounded-lg border border-[#E2E8F0] bg-white p-3.5 shadow-lg text-left pointer-events-none"
         >
-          <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+          <span className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
             <span className="font-mono font-semibold text-[#4F46E5] tabular-nums">
               [{citeNum}] {chunkData.chunk.sectionRef}
             </span>
             <span className="tabular-nums">Page {chunkData.chunk.page}</span>
-          </div>
-          <div className="mt-1 text-xs font-semibold text-[#0F172A] truncate">
+          </span>
+          <span className="block mt-1 text-xs font-semibold text-[#0F172A] truncate">
             {chunkData.chunk.docTitle}
-          </div>
-          <p className="mt-1.5 text-[11px] text-slate-700 leading-relaxed line-clamp-4">
+          </span>
+          <span className="block mt-1.5 text-[11px] text-slate-700 leading-relaxed line-clamp-4">
             {chunkData.chunk.text}
-          </p>
-          <div className="mt-2 pt-1.5 border-t border-slate-100 text-[10px] text-slate-500">
+          </span>
+          <span className="block mt-2 pt-1.5 border-t border-slate-100 text-[10px] text-slate-500">
             Click badge to lock in right-hand viewer
-          </div>
-        </div>
+          </span>
+        </span>
       )}
     </span>
   );

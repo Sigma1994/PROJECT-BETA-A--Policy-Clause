@@ -21,6 +21,7 @@ import type {
   DocumentsListResponse,
   QdrantStatusResponse,
 } from '../types/rag';
+import { readJsonSafe } from '../utils/http';
 
 interface DocumentsQdrantWorkspaceProps {
   qdrantStatus: QdrantStatusResponse | null;
@@ -175,6 +176,13 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
       });
       return;
     }
+    if (file.size > 24 * 1024 * 1024) {
+      setActionMessage({
+        type: 'warn',
+        text: 'File exceeds the 24 MB upload limit. Split large PDFs or paste extracted text.',
+      });
+      return;
+    }
     setSelectedFile(file);
     if (!docTitle.trim()) {
       setDocTitle(file.name.replace(/\.[^.]+$/, ''));
@@ -237,14 +245,14 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
         body: JSON.stringify(payload),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
+      const parsed = await readJsonSafe<{ document?: DocumentRecord; error?: string }>(res);
+      if (!parsed.ok || !parsed.data?.document) {
         setActionMessage({
           type: 'warn',
-          text: data?.error || 'Upload failed.',
+          text: parsed.errorText || 'Upload failed.',
         });
       } else {
-        const createdDoc = data.document as DocumentRecord;
+        const createdDoc = parsed.data.document;
         setSelectedDocId(createdDoc.docId);
         setSelectedFile(null);
         setRawText('');
@@ -279,16 +287,20 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
       const res = await fetch(`/api/documents/${encodeURIComponent(doc.docId)}`, {
         method: 'DELETE',
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const parsed = await readJsonSafe<{
+        removedChunks?: number;
+        qdrantMessage?: string;
+        error?: string;
+      }>(res);
+      if (!parsed.ok || !parsed.data) {
         setActionMessage({
           type: 'warn',
-          text: data?.error || 'Failed to delete document.',
+          text: parsed.errorText || 'Failed to delete document.',
         });
       } else {
         setActionMessage({
           type: 'ok',
-          text: `Deleted "${doc.docTitle}" (${data.removedChunks} chunks removed). ${data.qdrantMessage}`,
+          text: `Deleted "${doc.docTitle}" (${parsed.data.removedChunks ?? 0} chunks removed). ${parsed.data.qdrantMessage ?? ''}`,
         });
         if (selectedDocId === doc.docId) {
           setSelectedDocId(null);
@@ -312,16 +324,16 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
     setActionMessage(null);
     try {
       const res = await fetch('/api/qdrant/sync', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) {
+      const parsed = await readJsonSafe<{ message?: string; error?: string }>(res);
+      if (!parsed.ok || !parsed.data) {
         setActionMessage({
           type: 'warn',
-          text: data?.error || 'Qdrant sync failed.',
+          text: parsed.errorText || 'Qdrant sync failed.',
         });
       } else {
         setActionMessage({
           type: 'ok',
-          text: data.message,
+          text: parsed.data.message || 'Synced corpus to Qdrant.',
         });
         await fetchDocuments();
         onProbeQdrant();

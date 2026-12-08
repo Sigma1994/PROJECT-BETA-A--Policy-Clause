@@ -17,6 +17,8 @@ import {
 import {
   checkQdrantStatus,
   deleteDocumentFromQdrant,
+  getQdrantConfig,
+  scrollQdrantChunks,
   upsertChunksToQdrant,
 } from './qdrantClient.js';
 
@@ -28,6 +30,7 @@ function seedBuiltInDocuments() {
   const groups = new Map<string, PolicyChunk[]>();
   for (const chunk of all) {
     const id = chunk.docId ?? `BUILTIN-${chunk.docType}`;
+    chunk.docId = id;
     const list = groups.get(id) ?? [];
     list.push(chunk);
     groups.set(id, list);
@@ -429,7 +432,76 @@ export function startDocumentUploadJob(input: {
   return initialRecord;
 }
 
+let hydratedFromQdrant = false;
+
+async function hydrateDocumentsFromQdrantOnce() {
+  if (hydratedFromQdrant) return;
+  hydratedFromQdrant = true;
+
+  const cfg = getQdrantConfig();
+  if (cfg.mode !== 'QDRANT_CLOUD_REST') return;
+
+  try {
+    const remoteChunks = await scrollQdrantChunks(2000);
+    if (remoteChunks.length === 0) return;
+
+    const grouped = new Map<string, PolicyChunk[]>();
+    for (const c of remoteChunks) {
+      const id = c.docId ?? `QDRANT-${c.docType}`;
+      const arr = grouped.get(id) ?? [];
+      arr.push(c);
+      grouped.set(id, arr);
+    }
+
+    const now = new Date().toISOString();
+    for (const [docId, chunks] of grouped.entries()) {
+      const existing = DOCUMENTS_MAP.get(docId);
+      if (existing) {
+        existing.qdrantSync = 'SYNCED';
+        existing.qdrantMessage = `Verified ${chunks.length} vectors stored in Qdrant Cloud.`;
+        continue;
+      }
+
+      const first = chunks[0];
+      const maxPage = Math.max(...chunks.map((c) => c.page), 1);
+      const charCount = chunks.reduce((s, c) => s + c.text.length, 0);
+
+      addChunksToIndex(docId, chunks);
+      DOCUMENTS_MAP.set(docId, {
+        docId,
+        docTitle: first.docTitle,
+        fileName: `${docId.toLowerCase()}.qdrant`,
+        fileType: 'TXT',
+        docType: first.docType,
+        defaultCategory: first.clauseCategory,
+        planTier: first.planTier,
+        chunkCount: chunks.length,
+        pageCount: maxPage,
+        charCount,
+        status: 'INDEXED',
+        qdrantSync: 'SYNCED',
+        qdrantMessage: `Restored ${chunks.length} vectors from Qdrant Cloud (${cfg.collectionName}).`,
+        isBuiltIn: false,
+        uploadedAt: now,
+        processingMs: 1,
+        stagesCompleted: [
+          {
+            stage: 'INDEXED',
+            label: 'Restored from Qdrant Cloud',
+            completedAt: now,
+            detail: `Hydrated ${chunks.length} persisted vectors from collection "${cfg.collectionName}".`,
+          },
+        ],
+      });
+    }
+  } catch {
+    // Allow retry on subsequent list if Qdrant was temporarily unavailable
+    hydratedFromQdrant = false;
+  }
+}
+
 export async function listDocumentsWithCounts() {
+  await hydrateDocumentsFromQdrantOnce();
   const counts = getCorpusCounts();
   const qdrantStatus = await checkQdrantStatus(false);
   const docs = Array.from(DOCUMENTS_MAP.values()).sort((a, b) => {

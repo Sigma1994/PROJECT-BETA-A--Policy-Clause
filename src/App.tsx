@@ -39,6 +39,7 @@ import type {
   RetrievedChunk,
   SearchResponse,
 } from './types/rag';
+import { readJsonSafe } from './utils/http';
 
 const END_USER_SAMPLES = [
   'Is pre-existing hypertension covered immediately, or is there a waiting period?',
@@ -203,14 +204,14 @@ export default function App() {
           }),
         });
 
-        const data = await res.json();
-        if (!res.ok) {
+        const parsed = await readJsonSafe<SearchResponse & { error?: string }>(res);
+        if (!parsed.ok || !parsed.data) {
           setSearchError(
-            data?.error || `Search request failed with HTTP ${res.status}.`
+            parsed.errorText || `Search request failed with HTTP ${res.status}.`
           );
           setSearchResult(null);
         } else {
-          setSearchResult(data as SearchResponse);
+          setSearchResult(parsed.data);
         }
       } catch (err) {
         setSearchError(
@@ -346,11 +347,11 @@ export default function App() {
             : { includeDiagnostics: true, includeFaithfulness }
         ),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setEvalError(data?.error || 'Benchmark evaluation failed.');
+      const parsed = await readJsonSafe<EvalRunResponse & { error?: string }>(res);
+      if (!parsed.ok || !parsed.data) {
+        setEvalError(parsed.errorText || 'Benchmark evaluation failed.');
       } else {
-        setEvalData(data as EvalRunResponse);
+        setEvalData(parsed.data);
       }
     } catch (err) {
       setEvalError(

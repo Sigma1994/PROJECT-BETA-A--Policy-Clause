@@ -12,7 +12,7 @@ import {
   tokenizeLexical,
 } from './hybridEngine.js';
 
-const DENSE_VECTOR_DIM = 128;
+const DEFAULT_DENSE_DIM = 128;
 const SPARSE_BUCKET_MOD = 65536;
 
 export interface QdrantResolvedConfig {
@@ -21,6 +21,23 @@ export interface QdrantResolvedConfig {
   qdrantApiKey?: string;
   collectionName: string;
   bridgeUrl?: URL;
+}
+
+export interface QdrantCollectionSchema {
+  collectionName: string;
+  denseVectorName: string | null; // null = unnamed single vector
+  denseSize: number;
+  sparseVectorName: string | null; // null = no sparse vector configured
+}
+
+let cachedSchema: {
+  key: string;
+  schema: QdrantCollectionSchema;
+  expiresAt: number;
+} | null = null;
+
+export function clearQdrantSchemaCache() {
+  cachedSchema = null;
 }
 
 function parseHttpUrl(raw: string | undefined): URL | null {
@@ -74,20 +91,31 @@ function qdrantHeaders(apiKey?: string): Record<string, string> {
   return headers;
 }
 
-// Deterministic 128-dim L2-normalized hybrid vector (16 semantic concept axes + 112 hashed token/trigram projections)
-export function buildDenseVector128(text: string): number[] {
-  const vec = new Array<number>(DENSE_VECTOR_DIM).fill(0);
+// Deterministic L2-normalized hybrid vector adapting to any Qdrant collection dimension (e.g., 128, 384, 768)
+export function buildDenseVector(text: string, dim = DEFAULT_DENSE_DIM): number[] {
+  const safeDim = Math.max(16, Math.min(4096, Math.floor(dim)));
+  const vec = new Array<number>(safeDim).fill(0);
   const concept = computeConceptVector(text);
-  for (let i = 0; i < Math.min(16, concept.length); i++) {
+  const conceptSlots = Math.min(16, concept.length, safeDim);
+  for (let i = 0; i < conceptSlots; i++) {
     vec[i] = concept[i];
   }
 
+  const hashSlots = Math.max(1, safeDim - conceptSlots);
   const tokens = tokenizeLexical(text);
   for (const tok of tokens) {
     const hash = crypto.createHash('md5').update(tok).digest();
-    const bucket = 16 + (hash.readUInt16BE(0) % 112);
-    const sign = (hash[2] & 1) === 0 ? 1 : -1;
-    vec[bucket] += sign * (1 + Math.log1p(1));
+    const bucket1 = conceptSlots + (hash.readUInt16BE(0) % hashSlots);
+    const sign1 = (hash[2] & 1) === 0 ? 1 : -1;
+    const weight = Math.max(0.6, Math.min(3.0, getIdf(tok)));
+    vec[bucket1] += sign1 * weight;
+
+    // Secondary orthogonal projection for higher-dimensional spaces (e.g. 384+)
+    if (safeDim >= 128) {
+      const bucket2 = conceptSlots + (hash.readUInt16BE(4) % hashSlots);
+      const sign2 = (hash[6] & 1) === 0 ? 1 : -1;
+      vec[bucket2] += sign2 * weight * 0.5;
+    }
   }
 
   let norm = 0;
@@ -101,6 +129,10 @@ export function buildDenseVector128(text: string): number[] {
     vec[0] = 1;
   }
   return vec;
+}
+
+export function buildDenseVector128(text: string): number[] {
+  return buildDenseVector(text, DEFAULT_DENSE_DIM);
 }
 
 // Deterministic sparse vector (bucketed token hashes weighted by IDF)
@@ -130,6 +162,95 @@ function stablePointUuid(chunkId: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
+function extractSchemaFromCollectionJson(
+  collectionName: string,
+  payload: unknown
+): QdrantCollectionSchema {
+  const root = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+  const result = (root.result && typeof root.result === 'object' ? root.result : {}) as Record<
+    string,
+    unknown
+  >;
+  const config = (result.config && typeof result.config === 'object' ? result.config : {}) as Record<
+    string,
+    unknown
+  >;
+  const params = (config.params && typeof config.params === 'object' ? config.params : {}) as Record<
+    string,
+    unknown
+  >;
+
+  let denseVectorName: string | null = 'dense';
+  let denseSize = DEFAULT_DENSE_DIM;
+
+  const vectors = params.vectors;
+  if (vectors && typeof vectors === 'object') {
+    const vObj = vectors as Record<string, unknown>;
+    if (typeof vObj.size === 'number') {
+      // Single unnamed vector configuration
+      denseVectorName = null;
+      denseSize = vObj.size;
+    } else {
+      const keys = Object.keys(vObj);
+      if (keys.length > 0) {
+        const chosenKey = keys.includes('dense') ? 'dense' : keys[0];
+        const chosenCfg = vObj[chosenKey];
+        denseVectorName = chosenKey === '' ? null : chosenKey;
+        if (
+          chosenCfg &&
+          typeof chosenCfg === 'object' &&
+          typeof (chosenCfg as Record<string, unknown>).size === 'number'
+        ) {
+          denseSize = Number((chosenCfg as Record<string, unknown>).size);
+        }
+      }
+    }
+  }
+
+  let sparseVectorName: string | null = null;
+  const sparseVectors = params.sparse_vectors;
+  if (sparseVectors && typeof sparseVectors === 'object') {
+    const sKeys = Object.keys(sparseVectors as Record<string, unknown>);
+    if (sKeys.length > 0) {
+      sparseVectorName = sKeys.includes('bm25') ? 'bm25' : sKeys[0];
+    }
+  }
+
+  return {
+    collectionName,
+    denseVectorName,
+    denseSize,
+    sparseVectorName,
+  };
+}
+
+async function ensurePayloadIndexes(
+  baseUrl: URL,
+  collectionName: string,
+  apiKey: string | undefined,
+  existingSchema?: Record<string, unknown>
+): Promise<void> {
+  const requiredFields = ['doc_id', 'doc_type', 'clause_category'];
+  for (const field of requiredFields) {
+    if (existingSchema && Object.prototype.hasOwnProperty.call(existingSchema, field)) {
+      continue;
+    }
+    const idxUrl = new URL(
+      `/collections/${encodeURIComponent(collectionName)}/index`,
+      baseUrl
+    ).toString();
+    await fetch(idxUrl, {
+      method: 'PUT',
+      headers: qdrantHeaders(apiKey),
+      body: JSON.stringify({
+        field_name: field,
+        field_schema: 'keyword',
+      }),
+      signal: AbortSignal.timeout(6000),
+    }).catch(() => {});
+  }
+}
+
 export async function checkQdrantStatus(probe: boolean): Promise<QdrantStatusResponse> {
   const cfg = getQdrantConfig();
   const checkedAt = new Date().toISOString();
@@ -141,7 +262,7 @@ export async function checkQdrantStatus(probe: boolean): Promise<QdrantStatusRes
       mode: 'UNCONFIGURED',
       collectionName: cfg.collectionName,
       statusMessage:
-        'QDRANT_URL / QDRANT_BACKEND_URL is not configured in server secrets. Running on the built-in Hybrid RRF Vector Store.',
+        'QDRANT_URL / QDRANT_BACKEND_URL is not set in server environment variables (.env, .env.local, or host secrets). Running on the built-in Hybrid RRF Vector Store.',
       checkedAt,
     };
   }
@@ -213,7 +334,6 @@ export async function checkQdrantStatus(probe: boolean): Promise<QdrantStatusRes
     });
 
     if (res.status === 404) {
-      // Cluster reachable, collection not created yet
       return {
         configured: true,
         reachable: true,
@@ -243,11 +363,13 @@ export async function checkQdrantStatus(probe: boolean): Promise<QdrantStatusRes
         status?: string;
         points_count?: number;
         indexed_vectors_count?: number;
+        config?: unknown;
       };
     };
     const pointsCount = data.result?.points_count ?? 0;
     const indexedVectorsCount = data.result?.indexed_vectors_count ?? 0;
     const collectionStatus = data.result?.status ?? 'green';
+    const schema = extractSchemaFromCollectionJson(cfg.collectionName, data);
 
     return {
       configured: true,
@@ -257,7 +379,7 @@ export async function checkQdrantStatus(probe: boolean): Promise<QdrantStatusRes
       pointsCount,
       indexedVectorsCount,
       collectionStatus,
-      statusMessage: `Connected to Qdrant Cloud collection "${cfg.collectionName}" (${pointsCount} points, status: ${collectionStatus}).`,
+      statusMessage: `Connected to Qdrant Cloud collection "${cfg.collectionName}" (${pointsCount} points, ${schema.denseSize}d${schema.sparseVectorName ? ` + ${schema.sparseVectorName}` : ''}, status: ${collectionStatus}).`,
       checkedAt,
     };
   } catch {
@@ -273,9 +395,16 @@ export async function checkQdrantStatus(probe: boolean): Promise<QdrantStatusRes
   }
 }
 
-export async function ensureQdrantCollection(): Promise<void> {
+export async function ensureQdrantCollection(
+  forceRefresh = false
+): Promise<QdrantCollectionSchema | null> {
   const cfg = getQdrantConfig();
-  if (cfg.mode !== 'QDRANT_CLOUD_REST' || !cfg.qdrantUrl) return;
+  if (cfg.mode !== 'QDRANT_CLOUD_REST' || !cfg.qdrantUrl) return null;
+
+  const cacheKey = `${cfg.qdrantUrl.origin}/${cfg.collectionName}`;
+  if (!forceRefresh && cachedSchema && cachedSchema.key === cacheKey && Date.now() < cachedSchema.expiresAt) {
+    return cachedSchema.schema;
+  }
 
   const colUrl = new URL(
     `/collections/${encodeURIComponent(cfg.collectionName)}`,
@@ -285,10 +414,28 @@ export async function ensureQdrantCollection(): Promise<void> {
   const check = await fetch(colUrl, {
     method: 'GET',
     headers: qdrantHeaders(cfg.qdrantApiKey),
-    signal: AbortSignal.timeout(5000),
+    signal: AbortSignal.timeout(6000),
   });
 
-  if (check.ok) return;
+  if (check.ok) {
+    const existingJson = (await check.json()) as {
+      result?: { payload_schema?: Record<string, unknown> };
+    };
+    const schema = extractSchemaFromCollectionJson(cfg.collectionName, existingJson);
+    await ensurePayloadIndexes(
+      cfg.qdrantUrl,
+      cfg.collectionName,
+      cfg.qdrantApiKey,
+      existingJson.result?.payload_schema
+    );
+    cachedSchema = { key: cacheKey, schema, expiresAt: Date.now() + 30_000 };
+    return schema;
+  }
+
+  if (check.status !== 404) {
+    const msg = await check.text().catch(() => '');
+    throw new Error(`Qdrant collection inspection failed (${check.status}): ${msg}`);
+  }
 
   const createRes = await fetch(colUrl, {
     method: 'PUT',
@@ -296,7 +443,7 @@ export async function ensureQdrantCollection(): Promise<void> {
     body: JSON.stringify({
       vectors: {
         dense: {
-          size: DENSE_VECTOR_DIM,
+          size: DEFAULT_DENSE_DIM,
           distance: 'Cosine',
         },
       },
@@ -314,21 +461,16 @@ export async function ensureQdrantCollection(): Promise<void> {
     throw new Error(`Failed to create Qdrant collection (${createRes.status}): ${msg}`);
   }
 
-  for (const field of ['doc_id', 'doc_type', 'clause_category']) {
-    const idxUrl = new URL(
-      `/collections/${encodeURIComponent(cfg.collectionName)}/index`,
-      cfg.qdrantUrl
-    ).toString();
-    await fetch(idxUrl, {
-      method: 'PUT',
-      headers: qdrantHeaders(cfg.qdrantApiKey),
-      body: JSON.stringify({
-        field_name: field,
-        field_schema: 'keyword',
-      }),
-      signal: AbortSignal.timeout(5000),
-    }).catch(() => {});
-  }
+  await ensurePayloadIndexes(cfg.qdrantUrl, cfg.collectionName, cfg.qdrantApiKey);
+
+  const schema: QdrantCollectionSchema = {
+    collectionName: cfg.collectionName,
+    denseVectorName: 'dense',
+    denseSize: DEFAULT_DENSE_DIM,
+    sparseVectorName: 'bm25',
+  };
+  cachedSchema = { key: cacheKey, schema, expiresAt: Date.now() + 30_000 };
+  return schema;
 }
 
 export async function upsertChunksToQdrant(
@@ -348,16 +490,32 @@ export async function upsertChunksToQdrant(
     return { synced: true, count: 0, message: 'No chunks to upsert.' };
   }
 
-  await ensureQdrantCollection();
+  const schema = await ensureQdrantCollection(true);
+  const denseDim = schema?.denseSize ?? DEFAULT_DENSE_DIM;
+  const denseName = schema ? schema.denseVectorName : 'dense';
+  const sparseName = schema ? schema.sparseVectorName : 'bm25';
 
   const points = chunks.map((chunk) => {
     const composite = `${chunk.sectionRef} ${chunk.docTitle} ${chunk.planTier} ${chunk.clauseCategory} ${chunk.text} ${chunk.keyTerms.join(' ')}`;
+    const denseVec = buildDenseVector(composite, denseDim);
+
+    let vectorPayload: number[] | Record<string, unknown>;
+    if (!denseName) {
+      // Single unnamed dense vector collection
+      vectorPayload = denseVec;
+    } else {
+      const named: Record<string, unknown> = {
+        [denseName]: denseVec,
+      };
+      if (sparseName) {
+        named[sparseName] = buildSparseVector(composite);
+      }
+      vectorPayload = named;
+    }
+
     return {
       id: stablePointUuid(chunk.chunkId),
-      vector: {
-        dense: buildDenseVector128(composite),
-        bm25: buildSparseVector(composite),
-      },
+      vector: vectorPayload,
       payload: {
         chunk_id: chunk.chunkId,
         doc_id: chunk.docId ?? docId,
@@ -373,28 +531,104 @@ export async function upsertChunksToQdrant(
     };
   });
 
+  const BATCH_SIZE = 80;
   const upsertUrl = new URL(
     `/collections/${encodeURIComponent(cfg.collectionName)}/points?wait=true`,
     cfg.qdrantUrl
   ).toString();
 
-  const res = await fetch(upsertUrl, {
-    method: 'PUT',
-    headers: qdrantHeaders(cfg.qdrantApiKey),
-    body: JSON.stringify({ points }),
-    signal: AbortSignal.timeout(15000),
-  });
+  for (let i = 0; i < points.length; i += BATCH_SIZE) {
+    const batch = points.slice(i, i + BATCH_SIZE);
+    const res = await fetch(upsertUrl, {
+      method: 'PUT',
+      headers: qdrantHeaders(cfg.qdrantApiKey),
+      body: JSON.stringify({ points: batch }),
+      signal: AbortSignal.timeout(20000),
+    });
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Qdrant upsert failed (${res.status}): ${errText}`);
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      clearQdrantSchemaCache();
+      throw new Error(`Qdrant upsert failed (${res.status}): ${errText}`);
+    }
   }
 
   return {
     synced: true,
     count: points.length,
-    message: `Upserted ${points.length} vectors to Qdrant Cloud (${cfg.collectionName}).`,
+    message: `Upserted ${points.length} vectors (${denseDim}d${sparseName ? ` + ${sparseName}` : ''}) to Qdrant Cloud (${cfg.collectionName}).`,
   };
+}
+
+export async function scrollQdrantChunks(maxPoints = 2000): Promise<PolicyChunk[]> {
+  const cfg = getQdrantConfig();
+  if (cfg.mode !== 'QDRANT_CLOUD_REST' || !cfg.qdrantUrl) return [];
+
+  const scrollUrl = new URL(
+    `/collections/${encodeURIComponent(cfg.collectionName)}/points/scroll`,
+    cfg.qdrantUrl
+  ).toString();
+
+  const results: PolicyChunk[] = [];
+  let nextOffset: string | number | null | undefined = undefined;
+
+  while (results.length < maxPoints) {
+    const pageLimit = Math.min(250, maxPoints - results.length);
+    const bodyObj: Record<string, unknown> = {
+      limit: pageLimit,
+      with_payload: true,
+      with_vector: false,
+    };
+    if (nextOffset !== undefined && nextOffset !== null) {
+      bodyObj.offset = nextOffset;
+    }
+
+    const res = await fetch(scrollUrl, {
+      method: 'POST',
+      headers: qdrantHeaders(cfg.qdrantApiKey),
+      body: JSON.stringify(bodyObj),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!res.ok) break;
+
+    const data = (await res.json()) as {
+      result?: {
+        points?: Array<{ payload?: Record<string, unknown> }>;
+        next_page_offset?: string | number | null;
+      };
+    };
+
+    const points = data.result?.points ?? [];
+    for (const pt of points) {
+      const p = pt.payload ?? {};
+      const text = String(p.text ?? '').trim();
+      const chunkId = String(p.chunk_id ?? '');
+      if (!text || !chunkId) continue;
+
+      results.push({
+        chunkId,
+        docId: p.doc_id ? String(p.doc_id) : undefined,
+        docTitle: String(p.doc_title ?? 'Qdrant Policy Document'),
+        docType: String(p.doc_type ?? 'HEALTH_POLICY') as PolicyChunk['docType'],
+        clauseCategory: String(
+          p.clause_category ?? 'Outpatient/Inpatient Limits'
+        ) as PolicyChunk['clauseCategory'],
+        sectionRef: String(p.section_ref ?? 'Section N/A'),
+        page: Number(p.page ?? 1),
+        planTier: String(p.plan_tier ?? 'ALL TIERS'),
+        text,
+        keyTerms: Array.isArray(p.key_terms) ? p.key_terms.map(String) : [],
+      });
+    }
+
+    nextOffset = data.result?.next_page_offset;
+    if (nextOffset === undefined || nextOffset === null || points.length === 0) {
+      break;
+    }
+  }
+
+  return results;
 }
 
 export async function deleteDocumentFromQdrant(
@@ -407,6 +641,8 @@ export async function deleteDocumentFromQdrant(
       message: 'Deleted from local hybrid vector store.',
     };
   }
+
+  await ensureQdrantCollection().catch(() => {});
 
   const delUrl = new URL(
     `/collections/${encodeURIComponent(cfg.collectionName)}/points/delete?wait=true`,
@@ -451,6 +687,11 @@ export async function searchQdrantDirect(
     throw new Error('Direct Qdrant REST is not configured.');
   }
 
+  const schema = await ensureQdrantCollection().catch(() => null);
+  const denseDim = schema?.denseSize ?? DEFAULT_DENSE_DIM;
+  const denseName = schema ? schema.denseVectorName : 'dense';
+  const sparseName = schema ? schema.sparseVectorName : 'bm25';
+
   const must: Record<string, unknown>[] = [];
   if (docTypeFilter !== 'ALL') {
     must.push({ key: 'doc_type', match: { value: docTypeFilter } });
@@ -460,7 +701,7 @@ export async function searchQdrantDirect(
   }
 
   const filterObj = must.length > 0 ? { must } : undefined;
-  const qDense = buildDenseVector128(query);
+  const qDense = buildDenseVector(query, denseDim);
   const qSparse = buildSparseVector(query);
 
   const queryUrl = new URL(
@@ -468,32 +709,51 @@ export async function searchQdrantDirect(
     cfg.qdrantUrl
   ).toString();
 
+  const requestBody =
+    denseName && sparseName
+      ? {
+          prefetch: [
+            {
+              query: qDense,
+              using: denseName,
+              filter: filterObj,
+              limit: 15,
+            },
+            {
+              query: qSparse,
+              using: sparseName,
+              filter: filterObj,
+              limit: 15,
+            },
+          ],
+          query: { fusion: 'rrf' },
+          limit,
+          with_payload: true,
+        }
+      : {
+          query: qDense,
+          ...(denseName ? { using: denseName } : {}),
+          filter: filterObj,
+          limit,
+          with_payload: true,
+        };
+
   const res = await fetch(queryUrl, {
     method: 'POST',
     headers: qdrantHeaders(cfg.qdrantApiKey),
-    body: JSON.stringify({
-      prefetch: [
-        {
-          query: qDense,
-          using: 'dense',
-          filter: filterObj,
-          limit: 15,
-        },
-        {
-          query: qSparse,
-          using: 'bm25',
-          filter: filterObj,
-          limit: 15,
-        },
-      ],
-      query: { fusion: 'rrf' },
-      limit,
-      with_payload: true,
-    }),
+    body: JSON.stringify(requestBody),
     signal: AbortSignal.timeout(8000),
   });
 
+  if (res.status === 404) {
+    clearQdrantSchemaCache();
+    throw new Error(
+      `Collection "${cfg.collectionName}" has not been initialized in Qdrant yet. Open Documents & Qdrant DB and click "Sync Corpus to Qdrant" or upload a document.`
+    );
+  }
+
   if (!res.ok) {
+    clearQdrantSchemaCache();
     const txt = await res.text().catch(() => '');
     throw new Error(`Qdrant query failed (${res.status}): ${txt}`);
   }
@@ -524,10 +784,10 @@ export async function searchQdrantDirect(
         chunkId: String(p.chunk_id ?? `QD-${idx + 1}`),
         docId: p.doc_id ? String(p.doc_id) : undefined,
         docTitle: String(p.doc_title ?? 'Qdrant Policy Document'),
-        docType: (String(p.doc_type ?? 'HEALTH_POLICY') as PolicyChunk['docType']),
-        clauseCategory: (String(
+        docType: String(p.doc_type ?? 'HEALTH_POLICY') as PolicyChunk['docType'],
+        clauseCategory: String(
           p.clause_category ?? 'Outpatient/Inpatient Limits'
-        ) as PolicyChunk['clauseCategory']),
+        ) as PolicyChunk['clauseCategory'],
         sectionRef: String(p.section_ref ?? 'Section N/A'),
         page: Number(p.page ?? 1),
         planTier: String(p.plan_tier ?? 'ALL TIERS'),

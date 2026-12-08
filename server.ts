@@ -1,8 +1,13 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
+
+dotenv.config({ quiet: true });
+if (fs.existsSync(path.resolve(process.cwd(), '.env.local'))) {
+  dotenv.config({ path: path.resolve(process.cwd(), '.env.local'), override: false, quiet: true });
+}
 import { EVAL_BENCHMARK_DATASET, POLICY_CORPUS } from './src/server/policyCorpus.js';
 import {
   getAllIndexedChunks,
@@ -39,7 +44,10 @@ import type {
   SearchResponse,
 } from './src/types/rag.js';
 
-const PORT = 3000;
+const PORT =
+  process.env.NODE_ENV === 'production' && process.env.PORT
+    ? Number(process.env.PORT) || 3000
+    : 3000;
 
 const VALID_CATEGORIES = new Set<ClauseCategory>([
   'ALL',
@@ -143,7 +151,7 @@ function normalizeExternalQdrantChunks(payload: unknown): RetrievedChunk[] {
 
 async function createApp() {
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '35mb' }));
 
   // -----------------------------------------------------------------------
   // GET /api/qdrant-status
@@ -517,6 +525,37 @@ async function createApp() {
       return res.status(500).json({ error: message });
     }
   });
+
+  // Ensure unknown /api/* paths and Express payload/parse errors always return JSON, never HTML
+  app.use('/api', (_req: Request, res: Response) => {
+    return res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use(
+    (
+      err: unknown,
+      req: Request,
+      res: Response,
+      next: express.NextFunction
+    ) => {
+      if (!req.path.startsWith('/api')) {
+        return next(err);
+      }
+      const e = err as { type?: string; status?: number; message?: string };
+      if (e?.type === 'entity.too.large' || e?.status === 413) {
+        return res.status(413).json({
+          error:
+            'Uploaded file exceeds the 25 MB server limit. Split the PDF or upload text clauses directly.',
+        });
+      }
+      if (e instanceof SyntaxError || e?.status === 400) {
+        return res.status(400).json({ error: 'Invalid JSON request payload.' });
+      }
+      return res.status(e?.status && e.status >= 400 ? e.status : 500).json({
+        error: e?.message || 'Unexpected API server error.',
+      });
+    }
+  );
 
   // -----------------------------------------------------------------------
   // Vite Dev Middleware or Production Static Serving
