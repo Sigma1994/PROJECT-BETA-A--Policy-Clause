@@ -1,0 +1,175 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'davey.king254@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'orgId', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'orgId', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && isValidId(data.orgId)
+        && data.orgId == request.auth.uid
+        && data.role in ['member', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocumentRecord(data, docId) {
+      return data.keys().hasAll([
+          'docId', 'ownerId', 'orgId', 'docTitle', 'fileName', 'fileType',
+          'docType', 'defaultCategory', 'planTier', 'chunkCount', 'pageCount',
+          'charCount', 'status', 'qdrantSync', 'processingMs', 'stagesCompleted',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'docId', 'ownerId', 'orgId', 'docTitle', 'fileName', 'fileType',
+          'docType', 'defaultCategory', 'planTier', 'chunkCount', 'pageCount',
+          'charCount', 'status', 'qdrantSync', 'qdrantMessage', 'errorMessage',
+          'processingMs', 'stagesCompleted', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.docId)
+        && data.docId == docId
+        && isValidId(data.ownerId)
+        && isValidId(data.orgId)
+        && data.docTitle is string && data.docTitle.size() >= 1 && data.docTitle.size() <= 200
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 220
+        && data.fileType in ['PDF', 'TXT', 'MD', 'CSV', 'JSON', 'PASTE', 'BUILT_IN']
+        && data.docType in ['HEALTH_POLICY', 'MOTOR_POLICY', 'GROUP_LIFE', 'CLAIMS_SOP']
+        && data.defaultCategory in ['Waiting Periods', 'Exclusions', 'Outpatient/Inpatient Limits', 'Subrogation']
+        && data.planTier is string && data.planTier.size() >= 1 && data.planTier.size() <= 100
+        && data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 10000
+        && data.pageCount is int && data.pageCount >= 0 && data.pageCount <= 5000
+        && data.charCount is int && data.charCount >= 0 && data.charCount <= 25000000
+        && data.status in ['QUEUED', 'EXTRACTING', 'CHUNKING', 'VECTORIZING', 'INDEXING_QDRANT', 'INDEXED', 'FAILED']
+        && data.qdrantSync in ['LOCAL_ONLY', 'SYNCED', 'QDRANT_ERROR']
+        && (!('qdrantMessage' in data) || (data.qdrantMessage is string && data.qdrantMessage.size() <= 500))
+        && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 500))
+        && data.processingMs is int && data.processingMs >= 0 && data.processingMs <= 600000
+        && data.stagesCompleted is list && data.stagesCompleted.size() <= 8
+        && (data.stagesCompleted.size() == 0 || data.stagesCompleted[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().role == 'member'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().orgId == existing().orgId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']))
+        );
+
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /documents/{docId} {
+      allow get: if isSignedIn()
+        && isValidId(docId)
+        && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow list: if isSignedIn()
+        && (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(docId)
+        && isValidDocumentRecord(incoming(), docId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().orgId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(docId)
+        && isValidDocumentRecord(incoming(), docId)
+        && incoming().docId == existing().docId
+        && incoming().ownerId == existing().ownerId
+        && incoming().orgId == existing().orgId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid
+            && (
+              (
+                !(existing().status in ['INDEXED', 'FAILED'])
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'chunkCount', 'pageCount', 'charCount', 'status',
+                  'qdrantSync', 'qdrantMessage', 'errorMessage',
+                  'processingMs', 'stagesCompleted', 'updatedAt'
+                ])
+              ) ||
+              (
+                existing().status == 'INDEXED'
+                && incoming().status == 'INDEXED'
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'qdrantSync', 'qdrantMessage', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(docId)
+        && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+  }
+}

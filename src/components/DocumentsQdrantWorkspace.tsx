@@ -13,6 +13,12 @@ import {
   UploadCloud,
   XCircle,
 } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import {
+  deleteDocumentFromFirestore,
+  listUserDocumentsFromFirestore,
+  saveDocumentRecordToFirestore,
+} from '../lib/firestoreDocuments';
 import type {
   ClauseCategory,
   DocTypeFilter,
@@ -44,17 +50,6 @@ function inferFileType(fileName: string): DocumentRecord['fileType'] {
   return 'TXT';
 }
 
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
-}
-
 export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> = ({
   qdrantStatus,
   probingQdrant,
@@ -62,6 +57,8 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
   onCorpusChanged,
   onSearchUploadedDoc,
 }) => {
+  const { user, getAuthHeaders } = useAuth();
+  const syncedStateRef = useRef<Map<string, string>>(new Map());
   const [docsData, setDocsData] = useState<DocumentsListResponse | null>(null);
   const [loadingDocs, setLoadingDocs] = useState(true);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
@@ -90,37 +87,72 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const syncDocsToFirestoreIfChanged = useCallback(
+    async (docs: DocumentRecord[]) => {
+      if (!user) return;
+      for (const d of docs) {
+        if (d.isBuiltIn) continue;
+        const fingerprint = `${d.status}|${d.qdrantSync}|${d.chunkCount}|${d.stagesCompleted.length}`;
+        if (syncedStateRef.current.get(d.docId) === fingerprint) continue;
+        syncedStateRef.current.set(d.docId, fingerprint);
+        void saveDocumentRecordToFirestore(d, user.uid).catch((err) => {
+          console.warn('Firestore document sync warning:', err);
+        });
+      }
+    },
+    [user]
+  );
+
   const fetchDocuments = useCallback(async () => {
+    if (!user) return;
     try {
-      const res = await fetch('/api/documents');
-      if (res.ok) {
-        const data = (await res.json()) as DocumentsListResponse;
-        setDocsData(data);
-        setSelectedDocId((curr) => curr ?? data.documents[0]?.docId ?? null);
+      const headers = await getAuthHeaders();
+      const [apiRes, fsDocs] = await Promise.all([
+        fetch('/api/documents', { headers }),
+        listUserDocumentsFromFirestore(user.uid).catch(() => [] as DocumentRecord[]),
+      ]);
+
+      if (apiRes.ok) {
+        const data = (await apiRes.json()) as DocumentsListResponse;
+        const apiIds = new Set(data.documents.map((d) => d.docId));
+        const mergedDocs = [
+          ...data.documents,
+          ...fsDocs.filter((fd) => !apiIds.has(fd.docId)),
+        ];
+        setDocsData({ ...data, documents: mergedDocs });
+        setSelectedDocId((curr) => curr ?? mergedDocs[0]?.docId ?? null);
+        void syncDocsToFirestoreIfChanged(data.documents);
       }
     } catch {
       // Ignore transient network errors
     } finally {
       setLoadingDocs(false);
     }
-  }, []);
+  }, [user, getAuthHeaders, syncDocsToFirestoreIfChanged]);
 
-  const fetchDocumentDetail = useCallback(async (docId: string) => {
-    setLoadingDetail(true);
-    try {
-      const res = await fetch(`/api/documents/${encodeURIComponent(docId)}`);
-      if (res.ok) {
-        const detail = (await res.json()) as DocumentDetailResponse;
-        setSelectedDetail(detail);
-      } else {
+  const fetchDocumentDetail = useCallback(
+    async (docId: string) => {
+      if (!user) return;
+      setLoadingDetail(true);
+      try {
+        const headers = await getAuthHeaders();
+        const res = await fetch(`/api/documents/${encodeURIComponent(docId)}`, {
+          headers,
+        });
+        if (res.ok) {
+          const detail = (await res.json()) as DocumentDetailResponse;
+          setSelectedDetail(detail);
+        } else {
+          setSelectedDetail(null);
+        }
+      } catch {
         setSelectedDetail(null);
+      } finally {
+        setLoadingDetail(false);
       }
-    } catch {
-      setSelectedDetail(null);
-    } finally {
-      setLoadingDetail(false);
-    }
-  }, []);
+    },
+    [user, getAuthHeaders]
+  );
 
   useEffect(() => {
     fetchDocuments();
@@ -211,41 +243,46 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
 
     setUploading(true);
     try {
-      let payload: Record<string, unknown>;
+      const authHeaders = await getAuthHeaders();
+      let res: Response;
 
       if (inputMode === 'FILE' && selectedFile) {
         const fileType = inferFileType(selectedFile.name);
-        const buf = await selectedFile.arrayBuffer();
-        const base64 = arrayBufferToBase64(buf);
-        payload = {
-          fileName: selectedFile.name,
-          fileType,
-          docTitle: docTitle.trim() || selectedFile.name,
-          docType,
-          defaultCategory,
-          planTier,
-          contentBase64: base64,
-        };
+        const formData = new FormData();
+        formData.append('file', selectedFile);
+        formData.append('fileType', fileType);
+        formData.append('docTitle', docTitle.trim() || selectedFile.name);
+        formData.append('docType', docType);
+        formData.append('defaultCategory', defaultCategory);
+        formData.append('planTier', planTier);
+
+        res = await fetch('/api/documents/upload', {
+          method: 'POST',
+          headers: authHeaders,
+          body: formData,
+        });
       } else {
         const title = docTitle.trim() || 'Pasted Policy Wording';
-        payload = {
-          fileName: `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.txt`,
-          fileType: 'PASTE',
-          docTitle: title,
-          docType,
-          defaultCategory,
-          planTier,
-          rawText: rawText.trim(),
-        };
+        res = await fetch('/api/documents/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            fileName: `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.txt`,
+            fileType: 'PASTE',
+            docTitle: title,
+            docType,
+            defaultCategory,
+            planTier,
+            rawText: rawText.trim(),
+          }),
+        });
       }
 
-      const res = await fetch('/api/documents/upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      const parsed = await readJsonSafe<{ document?: DocumentRecord; error?: string }>(res);
+      const parsed = await readJsonSafe<{
+        document?: DocumentRecord;
+        queueMode?: string;
+        error?: string;
+      }>(res);
       if (!parsed.ok || !parsed.data?.document) {
         setActionMessage({
           type: 'warn',
@@ -253,6 +290,11 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
         });
       } else {
         const createdDoc = parsed.data.document;
+        if (user) {
+          void saveDocumentRecordToFirestore(createdDoc, user.uid).catch((err) => {
+            console.warn('Firestore initial save warning:', err);
+          });
+        }
         setSelectedDocId(createdDoc.docId);
         setSelectedFile(null);
         setRawText('');
@@ -260,7 +302,7 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
         if (fileInputRef.current) fileInputRef.current.value = '';
         setActionMessage({
           type: 'ok',
-          text: `Queued "${createdDoc.docTitle}" for extraction, chunking, and vector indexing.`,
+          text: `Queued "${createdDoc.docTitle}" (${parsed.data.queueMode === 'BULLMQ_REDIS' ? 'BullMQ + Redis' : 'Async Worker'}) for extraction, chunking, and vector indexing.`,
         });
         await fetchDocuments();
         await fetchDocumentDetail(createdDoc.docId);
@@ -284,8 +326,10 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
     setDeletingId(doc.docId);
     setActionMessage(null);
     try {
+      const authHeaders = await getAuthHeaders();
       const res = await fetch(`/api/documents/${encodeURIComponent(doc.docId)}`, {
         method: 'DELETE',
+        headers: authHeaders,
       });
       const parsed = await readJsonSafe<{
         removedChunks?: number;
@@ -298,6 +342,10 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
           text: parsed.errorText || 'Failed to delete document.',
         });
       } else {
+        if (!doc.isBuiltIn) {
+          void deleteDocumentFromFirestore(doc.docId).catch(() => {});
+          syncedStateRef.current.delete(doc.docId);
+        }
         setActionMessage({
           type: 'ok',
           text: `Deleted "${doc.docTitle}" (${parsed.data.removedChunks ?? 0} chunks removed). ${parsed.data.qdrantMessage ?? ''}`,
@@ -323,7 +371,11 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
     setSyncingQdrant(true);
     setActionMessage(null);
     try {
-      const res = await fetch('/api/qdrant/sync', { method: 'POST' });
+      const authHeaders = await getAuthHeaders();
+      const res = await fetch('/api/qdrant/sync', {
+        method: 'POST',
+        headers: authHeaders,
+      });
       const parsed = await readJsonSafe<{ message?: string; error?: string }>(res);
       if (!parsed.ok || !parsed.data) {
         setActionMessage({
@@ -723,7 +775,8 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
                             </button>
                             <button
                               type="button"
-                              disabled={deletingId === doc.docId}
+                              disabled={deletingId === doc.docId || doc.isBuiltIn}
+                              title={doc.isBuiltIn ? 'Built-in corpus documents are read-only' : undefined}
                               onClick={() => handleDeleteDocument(doc)}
                               aria-label={`Delete ${doc.docTitle}`}
                               className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-[#DC2626] disabled:opacity-40 cursor-pointer"

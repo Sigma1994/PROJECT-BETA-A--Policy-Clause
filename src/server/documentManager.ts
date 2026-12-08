@@ -12,6 +12,7 @@ import {
   getAllIndexedChunks,
   getChunksForDocument,
   getCorpusCounts,
+  PUBLIC_CORPUS_ORG,
   removeDocumentChunksFromIndex,
 } from './hybridEngine.js';
 import {
@@ -21,6 +22,12 @@ import {
   scrollQdrantChunks,
   upsertChunksToQdrant,
 } from './qdrantClient.js';
+import { bumpCorpusVersion } from './cacheStore.js';
+import {
+  enqueuePdfIngestionJob,
+  initPdfWorkerQueue,
+  type PdfIngestionJobPayload,
+} from './pdfQueue.js';
 
 const DOCUMENTS_MAP = new Map<string, DocumentRecord>();
 
@@ -44,6 +51,8 @@ function seedBuiltInDocuments() {
 
     DOCUMENTS_MAP.set(docId, {
       docId,
+      ownerId: PUBLIC_CORPUS_ORG,
+      orgId: PUBLIC_CORPUS_ORG,
       docTitle: first.docTitle,
       fileName: `${docId.toLowerCase()}.json`,
       fileType: 'BUILT_IN',
@@ -185,13 +194,24 @@ async function extractPagesFromInput(params: {
 
 function chunkPagesIntoClauses(params: {
   docId: string;
+  ownerId: string;
+  orgId: string;
   docTitle: string;
   docType: Exclude<DocTypeFilter, 'ALL'>;
   defaultCategory: Exclude<ClauseCategory, 'ALL'>;
   planTier: string;
   pages: string[];
 }): PolicyChunk[] {
-  const { docId, docTitle, docType, defaultCategory, planTier, pages } = params;
+  const {
+    docId,
+    ownerId,
+    orgId,
+    docTitle,
+    docType,
+    defaultCategory,
+    planTier,
+    pages,
+  } = params;
   const chunks: PolicyChunk[] = [];
   let seq = 1;
 
@@ -252,6 +272,8 @@ function chunkPagesIntoClauses(params: {
       chunks.push({
         chunkId: `${shortPrefix}-C${String(seq).padStart(3, '0')}`,
         docId,
+        ownerId,
+        orgId,
         docTitle,
         docType,
         clauseCategory: defaultCategory,
@@ -288,30 +310,145 @@ function appendStage(
   ];
 }
 
-export function startDocumentUploadJob(input: {
+async function processQueuedDocumentJob(input: PdfIngestionJobPayload): Promise<void> {
+  const { docId, orgId, ownerId } = input;
+  const t0 = performance.now();
+  try {
+    await new Promise((r) => setTimeout(r, 60));
+    appendStage(
+      docId,
+      'EXTRACTING',
+      'Extracting document text',
+      `Reading ${input.fileType} content from ${input.fileName}...`
+    );
+    const pages = await extractPagesFromInput({
+      fileName: input.fileName,
+      fileType: input.fileType,
+      contentBase64: input.fileBufferBase64,
+      rawText: input.rawText,
+    });
+    const charCount = pages.reduce((s, p) => s + p.length, 0);
+
+    const recAfterExtract = DOCUMENTS_MAP.get(docId);
+    if (recAfterExtract) {
+      recAfterExtract.pageCount = pages.length;
+      recAfterExtract.charCount = charCount;
+    }
+
+    await new Promise((r) => setTimeout(r, 80));
+    appendStage(
+      docId,
+      'CHUNKING',
+      'Clause-aware chunking',
+      `Extracted ${pages.length} page(s) (${charCount.toLocaleString()} chars). Splitting by policy section headers...`
+    );
+
+    const chunks = chunkPagesIntoClauses({
+      docId,
+      ownerId,
+      orgId,
+      docTitle: input.docTitle,
+      docType: input.docType,
+      defaultCategory: input.defaultCategory,
+      planTier: input.planTier,
+      pages,
+    });
+
+    if (chunks.length === 0) {
+      throw new Error('Document produced 0 readable policy clauses.');
+    }
+
+    await new Promise((r) => setTimeout(r, 80));
+    appendStage(
+      docId,
+      'VECTORIZING',
+      'Building Neural Dense + BM25 vectors',
+      `Tokenized ${chunks.length} clause chunks and queued vectorization (org: ${orgId}).`
+    );
+    addChunksToIndex(docId, chunks, orgId, ownerId);
+
+    const recAfterVec = DOCUMENTS_MAP.get(docId);
+    if (recAfterVec) {
+      recAfterVec.chunkCount = chunks.length;
+    }
+
+    await new Promise((r) => setTimeout(r, 60));
+    appendStage(
+      docId,
+      'INDEXING_QDRANT',
+      'Syncing to Qdrant Vector DB',
+      'Embedding with Gemini Embedding-2 and upserting org-scoped vectors...'
+    );
+
+    let qSync: DocumentRecord['qdrantSync'] = 'LOCAL_ONLY';
+    let qMsg = 'Indexed in local hybrid vector store (QDRANT_URL not configured).';
+
+    try {
+      const upRes = await upsertChunksToQdrant(docId, chunks);
+      qSync = upRes.synced ? 'SYNCED' : 'LOCAL_ONLY';
+      qMsg = upRes.message;
+    } catch (qErr) {
+      qSync = 'QDRANT_ERROR';
+      qMsg =
+        qErr instanceof Error
+          ? `Qdrant sync failed (kept in local store): ${qErr.message}`
+          : 'Qdrant sync failed.';
+    }
+
+    const finalRec = DOCUMENTS_MAP.get(docId);
+    if (finalRec) {
+      finalRec.qdrantSync = qSync;
+      finalRec.qdrantMessage = qMsg;
+      finalRec.processingMs = Math.max(1, Math.round(performance.now() - t0));
+    }
+    appendStage(docId, 'INDEXED', 'Processing complete', qMsg);
+    await bumpCorpusVersion(orgId);
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : 'Document processing failed unexpectedly.';
+    const failRec = DOCUMENTS_MAP.get(docId);
+    if (failRec) {
+      failRec.errorMessage = msg;
+      failRec.processingMs = Math.max(1, Math.round(performance.now() - t0));
+    }
+    appendStage(docId, 'FAILED', 'Processing failed', msg);
+    await bumpCorpusVersion(orgId);
+  }
+}
+
+initPdfWorkerQueue(processQueuedDocumentJob);
+
+export async function startDocumentUploadJob(input: {
+  ownerId: string;
+  orgId: string;
   fileName: string;
   fileType: DocumentRecord['fileType'];
   docTitle: string;
   docType: Exclude<DocTypeFilter, 'ALL'>;
   defaultCategory: Exclude<ClauseCategory, 'ALL'>;
   planTier: string;
-  contentBase64?: string;
+  fileBufferBase64?: string;
   rawText?: string;
-}): DocumentRecord {
+}): Promise<{ document: DocumentRecord; queueMode: 'BULLMQ_REDIS' | 'LOCAL_ASYNC_WORKER' }> {
   const docId = `DOC-${Date.now().toString(36).toUpperCase()}-${Math.random()
     .toString(36)
     .slice(2, 5)
     .toUpperCase()}`;
 
   const now = new Date().toISOString();
+  const docTitle = input.docTitle.trim() || input.fileName;
+  const planTier = input.planTier.trim() || 'ALL TIERS';
+
   const initialRecord: DocumentRecord = {
     docId,
-    docTitle: input.docTitle.trim() || input.fileName,
+    ownerId: input.ownerId,
+    orgId: input.orgId,
+    docTitle,
     fileName: input.fileName,
     fileType: input.fileType,
     docType: input.docType,
     defaultCategory: input.defaultCategory,
-    planTier: input.planTier.trim() || 'ALL TIERS',
+    planTier,
     chunkCount: 0,
     pageCount: 0,
     charCount: 0,
@@ -325,118 +462,35 @@ export function startDocumentUploadJob(input: {
         stage: 'QUEUED',
         label: 'Upload received & queued',
         completedAt: now,
-        detail: `Queued ${input.fileName} (${input.fileType}) for processing.`,
+        detail: `Queued ${input.fileName} (${input.fileType}) for async worker processing.`,
       },
     ],
   };
 
   DOCUMENTS_MAP.set(docId, initialRecord);
 
-  // Run async staged pipeline so client can observe real processing progression
-  void (async () => {
-    const t0 = performance.now();
-    try {
-      await new Promise((r) => setTimeout(r, 80));
-      appendStage(
-        docId,
-        'EXTRACTING',
-        'Extracting document text',
-        `Reading ${input.fileType} content from ${input.fileName}...`
-      );
-      const pages = await extractPagesFromInput(input);
-      const charCount = pages.reduce((s, p) => s + p.length, 0);
+  const queueMode = await enqueuePdfIngestionJob({
+    docId,
+    ownerId: input.ownerId,
+    orgId: input.orgId,
+    fileName: input.fileName,
+    fileType: input.fileType,
+    docTitle,
+    docType: input.docType,
+    defaultCategory: input.defaultCategory,
+    planTier,
+    fileBufferBase64: input.fileBufferBase64,
+    rawText: input.rawText,
+  });
 
-      const recAfterExtract = DOCUMENTS_MAP.get(docId);
-      if (recAfterExtract) {
-        recAfterExtract.pageCount = pages.length;
-        recAfterExtract.charCount = charCount;
-      }
-
-      await new Promise((r) => setTimeout(r, 120));
-      appendStage(
-        docId,
-        'CHUNKING',
-        'Clause-aware chunking',
-        `Extracted ${pages.length} page(s) (${charCount.toLocaleString()} chars). Splitting by policy section headers...`
-      );
-
-      const chunks = chunkPagesIntoClauses({
-        docId,
-        docTitle: initialRecord.docTitle,
-        docType: input.docType,
-        defaultCategory: input.defaultCategory,
-        planTier: initialRecord.planTier,
-        pages,
-      });
-
-      if (chunks.length === 0) {
-        throw new Error('Document produced 0 readable policy clauses.');
-      }
-
-      await new Promise((r) => setTimeout(r, 120));
-      appendStage(
-        docId,
-        'VECTORIZING',
-        'Building Dense + BM25 IDF vectors',
-        `Tokenized ${chunks.length} clause chunks and rebuilt BM25 IDF + Dense concept index.`
-      );
-      addChunksToIndex(docId, chunks);
-
-      const recAfterVec = DOCUMENTS_MAP.get(docId);
-      if (recAfterVec) {
-        recAfterVec.chunkCount = chunks.length;
-      }
-
-      await new Promise((r) => setTimeout(r, 80));
-      appendStage(
-        docId,
-        'INDEXING_QDRANT',
-        'Syncing to Qdrant Vector DB',
-        'Checking Qdrant cluster configuration and upserting named vectors...'
-      );
-
-      let qSync: DocumentRecord['qdrantSync'] = 'LOCAL_ONLY';
-      let qMsg = 'Indexed in local hybrid vector store (QDRANT_URL not configured).';
-
-      try {
-        const upRes = await upsertChunksToQdrant(docId, chunks);
-        qSync = upRes.synced ? 'SYNCED' : 'LOCAL_ONLY';
-        qMsg = upRes.message;
-      } catch (qErr) {
-        qSync = 'QDRANT_ERROR';
-        qMsg =
-          qErr instanceof Error
-            ? `Qdrant sync failed (kept in local store): ${qErr.message}`
-            : 'Qdrant sync failed.';
-      }
-
-      const finalRec = DOCUMENTS_MAP.get(docId);
-      if (finalRec) {
-        finalRec.qdrantSync = qSync;
-        finalRec.qdrantMessage = qMsg;
-        finalRec.processingMs = Math.max(1, Math.round(performance.now() - t0));
-      }
-      appendStage(docId, 'INDEXED', 'Processing complete', qMsg);
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Document processing failed unexpectedly.';
-      const failRec = DOCUMENTS_MAP.get(docId);
-      if (failRec) {
-        failRec.errorMessage = msg;
-        failRec.processingMs = Math.max(1, Math.round(performance.now() - t0));
-      }
-      appendStage(docId, 'FAILED', 'Processing failed', msg);
-    }
-  })();
-
-  return initialRecord;
+  return { document: initialRecord, queueMode };
 }
 
-let hydratedFromQdrant = false;
+const hydratedTenants = new Set<string>();
 
-async function hydrateDocumentsFromQdrantOnce() {
-  if (hydratedFromQdrant) return;
-  hydratedFromQdrant = true;
+async function hydrateDocumentsFromQdrantForTenant(orgId: string) {
+  if (hydratedTenants.has(orgId)) return;
+  hydratedTenants.add(orgId);
 
   const cfg = getQdrantConfig();
   if (cfg.mode !== 'QDRANT_CLOUD_REST') return;
@@ -447,6 +501,10 @@ async function hydrateDocumentsFromQdrantOnce() {
 
     const grouped = new Map<string, PolicyChunk[]>();
     for (const c of remoteChunks) {
+      const cOrg = c.orgId ?? PUBLIC_CORPUS_ORG;
+      if (cOrg !== PUBLIC_CORPUS_ORG && cOrg !== orgId) {
+        continue;
+      }
       const id = c.docId ?? `QDRANT-${c.docType}`;
       const arr = grouped.get(id) ?? [];
       arr.push(c);
@@ -465,10 +523,14 @@ async function hydrateDocumentsFromQdrantOnce() {
       const first = chunks[0];
       const maxPage = Math.max(...chunks.map((c) => c.page), 1);
       const charCount = chunks.reduce((s, c) => s + c.text.length, 0);
+      const chunkOrg = first.orgId ?? PUBLIC_CORPUS_ORG;
+      const chunkOwner = first.ownerId ?? chunkOrg;
 
-      addChunksToIndex(docId, chunks);
+      addChunksToIndex(docId, chunks, chunkOrg, chunkOwner);
       DOCUMENTS_MAP.set(docId, {
         docId,
+        ownerId: chunkOwner,
+        orgId: chunkOrg,
         docTitle: first.docTitle,
         fileName: `${docId.toLowerCase()}.qdrant`,
         fileType: 'TXT',
@@ -481,7 +543,7 @@ async function hydrateDocumentsFromQdrantOnce() {
         status: 'INDEXED',
         qdrantSync: 'SYNCED',
         qdrantMessage: `Restored ${chunks.length} vectors from Qdrant Cloud (${cfg.collectionName}).`,
-        isBuiltIn: false,
+        isBuiltIn: chunkOrg === PUBLIC_CORPUS_ORG && docId.startsWith('BUILTIN-'),
         uploadedAt: now,
         processingMs: 1,
         stagesCompleted: [
@@ -495,19 +557,25 @@ async function hydrateDocumentsFromQdrantOnce() {
       });
     }
   } catch {
-    // Allow retry on subsequent list if Qdrant was temporarily unavailable
-    hydratedFromQdrant = false;
+    hydratedTenants.delete(orgId);
   }
 }
 
-export async function listDocumentsWithCounts() {
-  await hydrateDocumentsFromQdrantOnce();
-  const counts = getCorpusCounts();
+function isDocVisibleToOrg(doc: DocumentRecord, orgId: string): boolean {
+  const docOrg = doc.orgId ?? PUBLIC_CORPUS_ORG;
+  return docOrg === PUBLIC_CORPUS_ORG || docOrg === orgId;
+}
+
+export async function listDocumentsWithCounts(orgId: string) {
+  await hydrateDocumentsFromQdrantForTenant(orgId);
+  const counts = getCorpusCounts(orgId);
   const qdrantStatus = await checkQdrantStatus(false);
-  const docs = Array.from(DOCUMENTS_MAP.values()).sort((a, b) => {
-    if (a.isBuiltIn !== b.isBuiltIn) return a.isBuiltIn ? 1 : -1;
-    return b.uploadedAt.localeCompare(a.uploadedAt);
-  });
+  const docs = Array.from(DOCUMENTS_MAP.values())
+    .filter((doc) => isDocVisibleToOrg(doc, orgId))
+    .sort((a, b) => {
+      if (a.isBuiltIn !== b.isBuiltIn) return a.isBuiltIn ? 1 : -1;
+      return b.uploadedAt.localeCompare(a.uploadedAt);
+    });
 
   return {
     documents: docs,
@@ -517,15 +585,22 @@ export async function listDocumentsWithCounts() {
   };
 }
 
-export function getDocumentDetail(docId: string): DocumentDetailResponse | null {
+export function getDocumentDetail(
+  docId: string,
+  orgId: string
+): DocumentDetailResponse | null {
   const doc = DOCUMENTS_MAP.get(docId);
-  if (!doc) return null;
-  const chunks = getChunksForDocument(docId);
+  if (!doc || !isDocVisibleToOrg(doc, orgId)) return null;
+  const chunks = getChunksForDocument(docId, orgId);
   return { document: doc, chunks };
 }
 
-export async function deleteDocumentById(docId: string): Promise<{
+export async function deleteDocumentById(
+  docId: string,
+  orgId: string
+): Promise<{
   deleted: boolean;
+  forbidden?: boolean;
   removedChunks: number;
   qdrantMessage: string;
 }> {
@@ -533,13 +608,31 @@ export async function deleteDocumentById(docId: string): Promise<{
   if (!doc) {
     return { deleted: false, removedChunks: 0, qdrantMessage: 'Document not found.' };
   }
+  const docOrg = doc.orgId ?? PUBLIC_CORPUS_ORG;
+  if (docOrg !== orgId && docOrg !== PUBLIC_CORPUS_ORG) {
+    return {
+      deleted: false,
+      forbidden: true,
+      removedChunks: 0,
+      qdrantMessage: 'Access denied for this organization document.',
+    };
+  }
+  if (doc.isBuiltIn) {
+    return {
+      deleted: false,
+      forbidden: true,
+      removedChunks: 0,
+      qdrantMessage: 'Shared built-in corpus handbooks cannot be deleted.',
+    };
+  }
 
-  const removedChunks = removeDocumentChunksFromIndex(docId);
+  const removedChunks = removeDocumentChunksFromIndex(docId, orgId);
   DOCUMENTS_MAP.delete(docId);
+  await bumpCorpusVersion(orgId);
 
   let qdrantMessage = 'Removed from local hybrid vector store.';
   try {
-    const qRes = await deleteDocumentFromQdrant(docId);
+    const qRes = await deleteDocumentFromQdrant(docId, orgId);
     qdrantMessage = qRes.message;
   } catch (err) {
     qdrantMessage =
@@ -551,22 +644,23 @@ export async function deleteDocumentById(docId: string): Promise<{
   return { deleted: true, removedChunks, qdrantMessage };
 }
 
-export async function syncAllIndexedChunksToQdrant(): Promise<{
+export async function syncAllIndexedChunksToQdrant(orgId: string): Promise<{
   syncedCount: number;
   message: string;
 }> {
-  const all = getAllIndexedChunks();
-  const res = await upsertChunksToQdrant('CORPUS_SYNC', all);
+  const visibleChunks = getAllIndexedChunks(orgId);
+  const res = await upsertChunksToQdrant('CORPUS_SYNC', visibleChunks);
   if (!res.synced) {
     throw new Error(res.message);
   }
 
   for (const doc of DOCUMENTS_MAP.values()) {
-    if (doc.status === 'INDEXED') {
+    if (doc.status === 'INDEXED' && isDocVisibleToOrg(doc, orgId)) {
       doc.qdrantSync = 'SYNCED';
       doc.qdrantMessage = `Synced (${doc.chunkCount} vectors) in Qdrant Cloud.`;
     }
   }
+  await bumpCorpusVersion(orgId);
 
   return {
     syncedCount: res.count,

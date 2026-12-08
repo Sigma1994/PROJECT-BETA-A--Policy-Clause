@@ -1,6 +1,9 @@
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
+import rateLimit from 'express-rate-limit';
 import fs from 'fs';
+import multer from 'multer';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 
@@ -8,6 +11,12 @@ dotenv.config({ quiet: true });
 if (fs.existsSync(path.resolve(process.cwd(), '.env.local'))) {
   dotenv.config({ path: path.resolve(process.cwd(), '.env.local'), override: false, quiet: true });
 }
+import { requireAuth, type AuthRequest } from './src/middleware/auth.js';
+import {
+  getCachedJson,
+  getCorpusVersion,
+  setCachedJson,
+} from './src/server/cacheStore.js';
 import { EVAL_BENCHMARK_DATASET, POLICY_CORPUS } from './src/server/policyCorpus.js';
 import {
   getAllIndexedChunks,
@@ -149,114 +158,160 @@ function normalizeExternalQdrantChunks(payload: unknown): RetrievedChunk[] {
   });
 }
 
+const uploadMiddleware = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 },
+});
+
+const searchLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => (req as AuthRequest).user?.uid || 'anon',
+  message: { error: 'Search rate limit exceeded (60/min). Please retry shortly.' },
+});
+
+const uploadLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => (req as AuthRequest).user?.uid || 'anon',
+  message: { error: 'Document upload rate limit exceeded (15/min). Please wait before uploading again.' },
+});
+
 async function createApp() {
   const app = express();
-  app.use(express.json({ limit: '35mb' }));
+  app.use(express.json({ limit: '5mb' }));
 
   // -----------------------------------------------------------------------
   // GET /api/qdrant-status
   // -----------------------------------------------------------------------
-  app.get('/api/qdrant-status', async (req: Request, res: Response) => {
+  app.get('/api/qdrant-status', requireAuth, async (req: AuthRequest, res: Response) => {
     const probe = req.query.probe === 'true';
     const payload = await checkQdrantStatus(probe);
     return res.json(payload);
   });
 
   // -----------------------------------------------------------------------
-  // Document Processing & Qdrant Vector Index Management
+  // Document Processing & Qdrant Vector Index Management (Org-Isolated)
   // -----------------------------------------------------------------------
-  app.get('/api/documents', async (_req: Request, res: Response) => {
-    const data = await listDocumentsWithCounts();
+  app.get('/api/documents', requireAuth, async (req: AuthRequest, res: Response) => {
+    const orgId = req.user?.orgId || req.user!.uid;
+    const data = await listDocumentsWithCounts(orgId);
     return res.json(data);
   });
 
-  app.get('/api/documents/:docId', (req: Request, res: Response) => {
-    const detail = getDocumentDetail(String(req.params.docId || ''));
+  app.get('/api/documents/:docId', requireAuth, (req: AuthRequest, res: Response) => {
+    const orgId = req.user?.orgId || req.user!.uid;
+    const detail = getDocumentDetail(String(req.params.docId || ''), orgId);
     if (!detail) {
       return res.status(404).json({ error: 'Document not found.' });
     }
     return res.json(detail);
   });
 
-  app.post('/api/documents/upload', (req: Request, res: Response) => {
-    try {
-      const body = (req.body ?? {}) as Record<string, unknown>;
-      const fileName =
-        typeof body.fileName === 'string' && body.fileName.trim()
-          ? body.fileName.trim().slice(0, 180)
-          : 'uploaded-policy.txt';
-      const docTitle =
-        typeof body.docTitle === 'string' && body.docTitle.trim()
-          ? body.docTitle.trim().slice(0, 180)
-          : fileName;
+  app.post(
+    '/api/documents/upload',
+    requireAuth,
+    uploadLimiter,
+    uploadMiddleware.single('file'),
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const ownerId = req.user!.uid;
+        const orgId = req.user?.orgId || ownerId;
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const uploadedFile = req.file;
 
-      const rawFileType = String(body.fileType ?? 'TXT').toUpperCase();
-      const allowedTypes = new Set(['PDF', 'TXT', 'MD', 'CSV', 'JSON', 'PASTE']);
-      const fileType = (
-        allowedTypes.has(rawFileType) ? rawFileType : 'TXT'
-      ) as DocumentRecord['fileType'];
+        const fileName = uploadedFile?.originalname
+          ? uploadedFile.originalname.trim().slice(0, 180)
+          : typeof body.fileName === 'string' && body.fileName.trim()
+            ? body.fileName.trim().slice(0, 180)
+            : 'uploaded-policy.txt';
 
-      const rawDocType = String(body.docType ?? 'HEALTH_POLICY');
-      const docType = (
-        VALID_DOC_TYPES.has(rawDocType as DocTypeFilter) && rawDocType !== 'ALL'
-          ? rawDocType
-          : 'HEALTH_POLICY'
-      ) as Exclude<DocTypeFilter, 'ALL'>;
+        const docTitle =
+          typeof body.docTitle === 'string' && body.docTitle.trim()
+            ? body.docTitle.trim().slice(0, 180)
+            : fileName;
 
-      const rawCat = String(body.defaultCategory ?? 'Outpatient/Inpatient Limits');
-      const defaultCategory = (
-        VALID_CATEGORIES.has(rawCat as ClauseCategory) && rawCat !== 'ALL'
-          ? rawCat
-          : 'Outpatient/Inpatient Limits'
-      ) as Exclude<ClauseCategory, 'ALL'>;
+        const rawFileType = String(body.fileType ?? 'TXT').toUpperCase();
+        const allowedTypes = new Set(['PDF', 'TXT', 'MD', 'CSV', 'JSON', 'PASTE']);
+        const fileType = (
+          allowedTypes.has(rawFileType) ? rawFileType : 'TXT'
+        ) as DocumentRecord['fileType'];
 
-      const planTier =
-        typeof body.planTier === 'string' && body.planTier.trim()
-          ? body.planTier.trim().slice(0, 80)
-          : 'ALL TIERS';
+        const rawDocType = String(body.docType ?? 'HEALTH_POLICY');
+        const docType = (
+          VALID_DOC_TYPES.has(rawDocType as DocTypeFilter) && rawDocType !== 'ALL'
+            ? rawDocType
+            : 'HEALTH_POLICY'
+        ) as Exclude<DocTypeFilter, 'ALL'>;
 
-      const contentBase64 =
-        typeof body.contentBase64 === 'string' ? body.contentBase64 : undefined;
-      const rawText = typeof body.rawText === 'string' ? body.rawText : undefined;
+        const rawCat = String(body.defaultCategory ?? 'Outpatient/Inpatient Limits');
+        const defaultCategory = (
+          VALID_CATEGORIES.has(rawCat as ClauseCategory) && rawCat !== 'ALL'
+            ? rawCat
+            : 'Outpatient/Inpatient Limits'
+        ) as Exclude<ClauseCategory, 'ALL'>;
 
-      if (!contentBase64 && (!rawText || !rawText.trim())) {
+        const planTier =
+          typeof body.planTier === 'string' && body.planTier.trim()
+            ? body.planTier.trim().slice(0, 80)
+            : 'ALL TIERS';
+
+        const fileBufferBase64 = uploadedFile
+          ? uploadedFile.buffer.toString('base64')
+          : typeof body.contentBase64 === 'string'
+            ? body.contentBase64
+            : undefined;
+        const rawText = typeof body.rawText === 'string' ? body.rawText : undefined;
+
+        if (!fileBufferBase64 && (!rawText || !rawText.trim())) {
+          return res.status(400).json({
+            error: 'Please provide a valid multipart file upload or paste policy wording text.',
+          });
+        }
+
+        const { document, queueMode } = await startDocumentUploadJob({
+          ownerId,
+          orgId,
+          fileName,
+          fileType,
+          docTitle,
+          docType,
+          defaultCategory,
+          planTier,
+          fileBufferBase64,
+          rawText,
+        });
+
+        return res.status(202).json({ document, queueMode });
+      } catch (err) {
         return res.status(400).json({
-          error: 'Please provide a valid file upload or paste policy wording text.',
+          error: err instanceof Error ? err.message : 'Invalid document upload payload.',
         });
       }
-
-      const document = startDocumentUploadJob({
-        fileName,
-        fileType,
-        docTitle,
-        docType,
-        defaultCategory,
-        planTier,
-        contentBase64,
-        rawText,
-      });
-
-      return res.status(202).json({ document });
-    } catch (err) {
-      return res.status(400).json({
-        error: err instanceof Error ? err.message : 'Invalid document upload payload.',
-      });
     }
-  });
+  );
 
-  app.delete('/api/documents/:docId', async (req: Request, res: Response) => {
+  app.delete('/api/documents/:docId', requireAuth, async (req: AuthRequest, res: Response) => {
     const docId = String(req.params.docId || '').trim();
+    const orgId = req.user?.orgId || req.user!.uid;
     if (!docId) {
       return res.status(400).json({ error: 'Document ID is required.' });
     }
-    const result = await deleteDocumentById(docId);
+    const result = await deleteDocumentById(docId, orgId);
+    if (result.forbidden) {
+      return res.status(403).json({ error: result.qdrantMessage });
+    }
     if (!result.deleted) {
       return res.status(404).json({ error: 'Document not found.' });
     }
     return res.json(result);
   });
 
-  app.post('/api/qdrant/sync', async (_req: Request, res: Response) => {
+  app.post('/api/qdrant/sync', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const cfg = getQdrantConfig();
       if (cfg.mode !== 'QDRANT_CLOUD_REST') {
@@ -265,7 +320,8 @@ async function createApp() {
             'QDRANT_URL and QDRANT_API_KEY must be configured in server secrets to sync vectors directly to Qdrant Cloud.',
         });
       }
-      const result = await syncAllIndexedChunksToQdrant();
+      const orgId = req.user?.orgId || req.user!.uid;
+      const result = await syncAllIndexedChunksToQdrant(orgId);
       return res.json(result);
     } catch (err) {
       return res.status(502).json({
@@ -275,11 +331,12 @@ async function createApp() {
   });
 
   // -----------------------------------------------------------------------
-  // POST /api/search
+  // POST /api/search (Org-Isolated + Redis/Memory Cached + Direct Qdrant)
   // -----------------------------------------------------------------------
-  app.post('/api/search', async (req: Request, res: Response) => {
+  app.post('/api/search', requireAuth, searchLimiter, async (req: AuthRequest, res: Response) => {
     const startMs = performance.now();
     try {
+      const orgId = req.user?.orgId || req.user!.uid;
       const body = (req.body ?? {}) as Record<string, unknown>;
       const query = typeof body.query === 'string' ? body.query.trim() : '';
       const rawCategory =
@@ -307,13 +364,31 @@ async function createApp() {
       const docTypeFilter = rawDocType as DocTypeFilter;
       const mode = rawMode as RetrievalMode;
 
+      const corpusVersion = await getCorpusVersion(orgId);
+      const queryHash = crypto
+        .createHash('sha256')
+        .update(`${orgId}:${corpusVersion}:${mode}:${docTypeFilter}:${categoryFilter}:${query}`)
+        .digest('hex');
+      const cacheKey = `search:v2:${queryHash}`;
+
+      const cached = await getCachedJson<SearchResponse>(cacheKey);
+      if (cached) {
+        return res.json({
+          ...cached,
+          cacheHit: true,
+          latencyMs: Math.max(1, Math.round(performance.now() - startMs)),
+        });
+      }
+
       let retrievedChunks: RetrievedChunk[] = [];
       let decomposedQueries: string[] = [query];
       let engineSource: SearchResponse['engineSource'] = 'IN_APP_HYBRID_ENGINE';
-
+      let embeddingSource: SearchResponse['embeddingSource'] = 'DETERMINISTIC_HYBRID';
       let retrievalMs = 0;
+
+      const qCfg = getQdrantConfig();
+
       if (mode === 'LIVE_QDRANT') {
-        const qCfg = getQdrantConfig();
         if (qCfg.mode === 'UNCONFIGURED') {
           return res.status(503).json({
             error:
@@ -325,12 +400,15 @@ async function createApp() {
         const rStart = performance.now();
         if (qCfg.mode === 'QDRANT_CLOUD_REST') {
           try {
-            retrievedChunks = await searchQdrantDirect(
+            const qdrantOut = await searchQdrantDirect(
               query,
               docTypeFilter,
               categoryFilter,
-              5
+              5,
+              orgId
             );
+            retrievedChunks = qdrantOut.chunks;
+            embeddingSource = qdrantOut.embeddingSource;
             retrievalMs = Math.max(1, Math.round(performance.now() - rStart));
             engineSource = 'LIVE_QDRANT_BACKEND';
           } catch (err) {
@@ -353,6 +431,7 @@ async function createApp() {
                 query,
                 categoryFilter,
                 docTypeFilter,
+                orgId,
                 limit: 5,
               }),
               signal: AbortSignal.timeout(8000),
@@ -380,14 +459,39 @@ async function createApp() {
       } else {
         decomposedQueries = await decomposeQuery(query);
         const rStart = performance.now();
-        retrievedChunks = retrieveMultiQueryChunks(
-          decomposedQueries,
-          mode,
-          categoryFilter,
-          5,
-          docTypeFilter
-        );
-        retrievalMs = Math.max(1, Math.round(performance.now() - rStart));
+
+        // In production when Qdrant Cloud REST is connected, route HYBRID directly to Qdrant for horizontal scaling
+        if (mode === 'HYBRID' && qCfg.mode === 'QDRANT_CLOUD_REST') {
+          try {
+            const qdrantOut = await searchQdrantDirect(
+              decomposedQueries.join(' '),
+              docTypeFilter,
+              categoryFilter,
+              5,
+              orgId
+            );
+            if (qdrantOut.chunks.length > 0) {
+              retrievedChunks = qdrantOut.chunks;
+              embeddingSource = qdrantOut.embeddingSource;
+              engineSource = 'LIVE_QDRANT_BACKEND';
+              retrievalMs = Math.max(1, Math.round(performance.now() - rStart));
+            }
+          } catch {
+            // Fall back cleanly to scoped in-memory hybrid index if Qdrant collection isn't populated yet
+          }
+        }
+
+        if (retrievedChunks.length === 0) {
+          retrievedChunks = retrieveMultiQueryChunks(
+            decomposedQueries,
+            mode,
+            categoryFilter,
+            5,
+            docTypeFilter,
+            orgId
+          );
+          retrievalMs = Math.max(1, Math.round(performance.now() - rStart));
+        }
       }
 
       const synthStart = performance.now();
@@ -413,6 +517,8 @@ async function createApp() {
         docTypeFilter,
         mode,
         engineSource,
+        embeddingSource,
+        cacheHit: false,
         coverageSufficiency: synthesis.coverageSufficiency,
         unsupportedWarning: synthesis.unsupportedWarning,
         summaryText: synthesis.summaryText,
@@ -422,7 +528,7 @@ async function createApp() {
         pipelineTrace: {
           retrievalMs,
           synthesisMs,
-          corpusSearched: getAllIndexedChunks().length,
+          corpusSearched: getAllIndexedChunks(orgId).length,
           topDenseChunkId: topDenseChunk?.chunk.chunkId ?? null,
           topSparseChunkId: topSparseChunk?.chunk.chunkId ?? null,
           matchedTermCount,
@@ -430,6 +536,7 @@ async function createApp() {
         },
       };
 
+      void setCachedJson(cacheKey, responsePayload, 300);
       return res.json(responsePayload);
     } catch (err) {
       const message =
@@ -441,7 +548,7 @@ async function createApp() {
   // -----------------------------------------------------------------------
   // POST /api/run-eval
   // -----------------------------------------------------------------------
-  app.post('/api/run-eval', async (req: Request, res: Response) => {
+  app.post('/api/run-eval', requireAuth, async (req: AuthRequest, res: Response) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const includeDiagnostics = body.includeDiagnostics !== false;
@@ -541,8 +648,8 @@ async function createApp() {
       if (!req.path.startsWith('/api')) {
         return next(err);
       }
-      const e = err as { type?: string; status?: number; message?: string };
-      if (e?.type === 'entity.too.large' || e?.status === 413) {
+      const e = err as { type?: string; code?: string; status?: number; message?: string };
+      if (e?.type === 'entity.too.large' || e?.code === 'LIMIT_FILE_SIZE' || e?.status === 413) {
         return res.status(413).json({
           error:
             'Uploaded file exceeds the 25 MB server limit. Split the PDF or upload text clauses directly.',

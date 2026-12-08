@@ -146,6 +146,18 @@ export const GroundedAnswerPane: React.FC<GroundedAnswerPaneProps> = ({
                 <span className="tabular-nums text-slate-700">
                   {result.retrievedChunks.length} sources
                 </span>
+                {result.embeddingSource === 'GEMINI_EMBEDDING_2' && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-[#4F46E5] font-medium">Gemini Embedding-2</span>
+                  </>
+                )}
+                {result.cacheHit && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-[#059669] font-medium">Cache Hit</span>
+                  </>
+                )}
               </div>
 
               {renderSufficiencyIndicator(result)}

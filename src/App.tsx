@@ -6,9 +6,12 @@ import {
   Database,
   FolderKanban,
   Info,
+  LogIn,
+  LogOut,
   Menu,
   Search,
   Server,
+  ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -28,6 +31,8 @@ import {
   WorkspaceSidebar,
   type WorkspaceView,
 } from './components/WorkspaceSidebar';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { AuthProvider, useAuth } from './context/AuthContext';
 import type {
   ClauseCategory,
   DocTypeFilter,
@@ -78,7 +83,17 @@ const ABOUT_STORAGE_KEY = 'policyclause_about_content_v1';
 
 type InspectorTab = 'CHUNKS' | 'EVAL' | 'COLAB';
 
-export default function App() {
+function AppShell() {
+  const {
+    user,
+    authReady,
+    signingIn,
+    authError,
+    signInWithGoogle,
+    signOutUser,
+    getAuthHeaders,
+  } = useAuth();
+
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('END_USER');
   const [lastDeskView, setLastDeskView] = useState<'END_USER' | 'DEVELOPER'>('END_USER');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -163,20 +178,27 @@ export default function App() {
     });
   }, []);
 
-  const fetchQdrantStatus = useCallback(async (probe = false) => {
-    setProbingQdrant(true);
-    try {
-      const res = await fetch(`/api/qdrant-status${probe ? '?probe=true' : ''}`);
-      if (res.ok) {
-        const data = (await res.json()) as QdrantStatusResponse;
-        setQdrantStatus(data);
+  const fetchQdrantStatus = useCallback(
+    async (probe = false) => {
+      if (!user) return;
+      setProbingQdrant(true);
+      try {
+        const headers = await getAuthHeaders();
+        const res = await fetch(`/api/qdrant-status${probe ? '?probe=true' : ''}`, {
+          headers,
+        });
+        if (res.ok) {
+          const data = (await res.json()) as QdrantStatusResponse;
+          setQdrantStatus(data);
+        }
+      } catch {
+        // Ignore transient probe errors
+      } finally {
+        setProbingQdrant(false);
       }
-    } catch {
-      // Ignore transient probe errors
-    } finally {
-      setProbingQdrant(false);
-    }
-  }, []);
+    },
+    [user, getAuthHeaders]
+  );
 
   const executeSearch = useCallback(
     async (
@@ -185,6 +207,7 @@ export default function App() {
       cat: ClauseCategory,
       m: RetrievalMode
     ) => {
+      if (!user) return;
       const trimmed = q.trim();
       if (!trimmed) return;
 
@@ -193,9 +216,10 @@ export default function App() {
       setActiveCitation(null);
 
       try {
+        const authHeaders = await getAuthHeaders();
         const res = await fetch('/api/search', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             query: trimmed,
             docTypeFilter: docType,
@@ -224,12 +248,14 @@ export default function App() {
         setSearchLoading(false);
       }
     },
-    []
+    [user, getAuthHeaders]
   );
 
   const fetchDocumentsSummary = useCallback(async () => {
+    if (!user) return;
     try {
-      const res = await fetch('/api/documents');
+      const headers = await getAuthHeaders();
+      const res = await fetch('/api/documents', { headers });
       if (res.ok) {
         const data = (await res.json()) as DocumentsListResponse;
         setTotalChunks(data.totalChunks);
@@ -238,16 +264,18 @@ export default function App() {
     } catch {
       // Ignore transient document summary errors
     }
-  }, []);
+  }, [user, getAuthHeaders]);
 
   useEffect(() => {
-    fetchQdrantStatus(false);
-    fetchDocumentsSummary();
-  }, [fetchQdrantStatus, fetchDocumentsSummary]);
+    if (!authReady || !user) return;
+    void fetchQdrantStatus(false);
+    void fetchDocumentsSummary();
+  }, [authReady, user, fetchQdrantStatus, fetchDocumentsSummary]);
 
   useEffect(() => {
-    executeSearch(submittedQuery, docTypeFilter, categoryFilter, mode);
-  }, [submittedQuery, docTypeFilter, categoryFilter, mode, executeSearch]);
+    if (!authReady || !user) return;
+    void executeSearch(submittedQuery, docTypeFilter, categoryFilter, mode);
+  }, [authReady, user, submittedQuery, docTypeFilter, categoryFilter, mode, executeSearch]);
 
   useEffect(() => {
     const handleOutsideClick = (ev: MouseEvent) => {
@@ -335,12 +363,14 @@ export default function App() {
     includeFaithfulness: boolean,
     customDataset?: EvalQueryPair[]
   ) => {
+    if (!user) return;
     setEvalLoading(true);
     setEvalError(null);
     try {
+      const authHeaders = await getAuthHeaders();
       const res = await fetch('/api/run-eval', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify(
           customDataset
             ? { customDataset, includeFaithfulness }
@@ -364,6 +394,71 @@ export default function App() {
 
   const activeSamples =
     workspaceView === 'END_USER' ? END_USER_SAMPLES : DEV_SAMPLES;
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
+        <div className="bg-slate-950 text-slate-200 text-[11px] py-1.5 px-4 text-center border-b border-slate-800">
+          Independent Production Blueprint — Hybrid Retrieval &amp; Recall Evaluation System
+          (60% AI Studio / 40% Qdrant Cloud &amp; Colab Eval | Public/Synthetic Policy Corpus)
+        </div>
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="text-xs text-slate-500">Initializing secure session...</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
+        <div className="bg-slate-950 text-slate-200 text-[11px] py-1.5 px-4 text-center border-b border-slate-800">
+          Independent Production Blueprint — Hybrid Retrieval &amp; Recall Evaluation System
+          (60% AI Studio / 40% Qdrant Cloud &amp; Colab Eval | Public/Synthetic Policy Corpus)
+        </div>
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-white border border-[#E2E8F0] rounded-lg p-7 space-y-5">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-md bg-indigo-50 text-[#4F46E5] border border-indigo-100 shrink-0">
+                <ShieldCheck className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="text-base font-semibold text-[#0F172A]">
+                  PolicyClause Hybrid RAG Workbench
+                </h1>
+                <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                  Sign in with Google to access multi-tenant claims search, streaming PDF
+                  ingestion, Firestore document history, and org-isolated Qdrant vectors.
+                </p>
+              </div>
+            </div>
+
+            {authError && (
+              <div className="rounded-md border border-amber-300 bg-[#FEF3C7] px-3.5 py-2.5 text-xs text-amber-950">
+                {authError}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void signInWithGoogle()}
+              disabled={signingIn}
+              className="w-full h-10 inline-flex items-center justify-center gap-2 px-4 text-xs sm:text-sm font-medium rounded-md bg-[#4F46E5] text-white hover:bg-indigo-700 disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              <LogIn className="w-4 h-4" />
+              <span>{signingIn ? 'Signing in...' : 'Sign in with Google'}</span>
+            </button>
+
+            <div className="pt-3 border-t border-slate-100 text-[11px] text-slate-500 leading-relaxed">
+              Every uploaded policy PDF and Qdrant point is tagged with your organization
+              identity (<span className="font-mono">org_id</span>) and enforced on every
+              search and delete query.
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
@@ -499,6 +594,21 @@ export default function App() {
                   </span>
                 </button>
               )}
+
+              <div className="hidden md:flex items-center gap-2 pl-2 border-l border-slate-200 text-xs text-slate-600">
+                <span className="max-w-[140px] truncate font-medium text-[#0F172A]" title={user.email || undefined}>
+                  {user.displayName || user.email || 'Signed In'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void signOutUser()}
+                  title="Sign out"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50 hover:text-[#0F172A] cursor-pointer"
+                >
+                  <LogOut className="w-3 h-3" />
+                  <span>Sign Out</span>
+                </button>
+              </div>
             </div>
           </header>
 
@@ -752,5 +862,15 @@ export default function App() {
         </div>
       </div>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <AuthProvider>
+        <AppShell />
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }

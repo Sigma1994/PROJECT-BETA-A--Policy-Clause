@@ -17,6 +17,8 @@ export type RetrievalMode = 'HYBRID' | 'DENSE' | 'SPARSE' | 'LIVE_QDRANT';
 export interface PolicyChunk {
   chunkId: string;
   docId?: string;
+  ownerId?: string;
+  orgId?: string;
   docTitle: string;
   docType: Exclude<DocTypeFilter, 'ALL'>;
   clauseCategory: Exclude<ClauseCategory, 'ALL'>;
@@ -58,6 +60,8 @@ export interface SearchResponse {
   docTypeFilter?: DocTypeFilter;
   mode: RetrievalMode;
   engineSource: 'IN_APP_HYBRID_ENGINE' | 'LIVE_QDRANT_BACKEND';
+  embeddingSource?: 'GEMINI_EMBEDDING_2' | 'DETERMINISTIC_HYBRID';
+  cacheHit?: boolean;
   coverageSufficiency: 'FULL' | 'PARTIAL' | 'INSUFFICIENT';
   unsupportedWarning: string | null;
   summaryText: string;
@@ -161,6 +165,8 @@ export interface ProcessingStageLog {
 
 export interface DocumentRecord {
   docId: string;
+  ownerId?: string;
+  orgId?: string;
   docTitle: string;
   fileName: string;
   fileType: 'BUILT_IN' | 'PDF' | 'TXT' | 'MD' | 'CSV' | 'JSON' | 'PASTE';

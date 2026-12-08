@@ -203,7 +203,7 @@ export const ExplainablePipeline: React.FC<ExplainablePipelineProps> = ({
               ? 'Tracing...'
               : audience === 'END_USER'
                 ? `Completed in ${(result.latencyMs / 1000).toFixed(1)}s`
-                : `${result.latencyMs} ms total · ${trace?.retrievalMs ?? 0} ms retrieval · ${trace?.synthesisMs ?? 0} ms synthesis`}
+                : `${result.latencyMs} ms total · ${trace?.retrievalMs ?? 0} ms retrieval · ${trace?.synthesisMs ?? 0} ms synthesis${result.cacheHit ? ' · CACHE HIT' : ''}${result.embeddingSource === 'GEMINI_EMBEDDING_2' ? ' · Gemini Embedding-2' : ''}`}
           </span>
         )}
       </div>

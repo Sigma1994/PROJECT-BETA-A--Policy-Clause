@@ -1,0 +1,173 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile and organization tenant assignment.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "orgId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["member", "admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "orgId", "role", "createdAt", "updatedAt"]
+    },
+    "PolicyDocumentRecord": {
+      "title": "PolicyDocumentRecord",
+      "description": "Persistent policy document metadata, processing stages, and Qdrant sync status owned by an organization/user.",
+      "type": "object",
+      "properties": {
+        "docId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orgId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "docTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 220
+        },
+        "fileType": {
+          "type": "string",
+          "enum": ["PDF", "TXT", "MD", "CSV", "JSON", "PASTE", "BUILT_IN"]
+        },
+        "docType": {
+          "type": "string",
+          "enum": ["HEALTH_POLICY", "MOTOR_POLICY", "GROUP_LIFE", "CLAIMS_SOP"]
+        },
+        "defaultCategory": {
+          "type": "string",
+          "enum": ["Waiting Periods", "Exclusions", "Outpatient/Inpatient Limits", "Subrogation"]
+        },
+        "planTier": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "chunkCount": {
+          "type": "integer"
+        },
+        "pageCount": {
+          "type": "integer"
+        },
+        "charCount": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["QUEUED", "EXTRACTING", "CHUNKING", "VECTORIZING", "INDEXING_QDRANT", "INDEXED", "FAILED"]
+        },
+        "qdrantSync": {
+          "type": "string",
+          "enum": ["LOCAL_ONLY", "SYNCED", "QDRANT_ERROR"]
+        },
+        "qdrantMessage": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "processingMs": {
+          "type": "integer"
+        },
+        "stagesCompleted": {
+          "type": "array",
+          "description": "Bounded processing stage timeline (max 8 entries)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "docId",
+        "ownerId",
+        "orgId",
+        "docTitle",
+        "fileName",
+        "fileType",
+        "docType",
+        "defaultCategory",
+        "planTier",
+        "chunkCount",
+        "pageCount",
+        "charCount",
+        "status",
+        "qdrantSync",
+        "processingMs",
+        "stagesCompleted",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Authenticated user profile with tenant orgId and role."
+    },
+    "/documents/{docId}": {
+      "schema": {
+        "$ref": "#/entities/PolicyDocumentRecord"
+      },
+      "description": "Persistent uploaded policy documents owned by authenticated users/orgs."
+    }
+  }
+}

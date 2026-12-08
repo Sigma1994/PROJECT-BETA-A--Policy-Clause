@@ -9,10 +9,12 @@ import type {
 import {
   computeConceptVector,
   getIdf,
+  PUBLIC_CORPUS_ORG,
   tokenizeLexical,
 } from './hybridEngine.js';
+import { embedTextsNeural, type EmbeddingSource } from './embeddingService.js';
 
-const DEFAULT_DENSE_DIM = 128;
+const DEFAULT_DENSE_DIM = 384;
 const SPARSE_BUCKET_MOD = 65536;
 
 export interface QdrantResolvedConfig {
@@ -230,7 +232,7 @@ async function ensurePayloadIndexes(
   apiKey: string | undefined,
   existingSchema?: Record<string, unknown>
 ): Promise<void> {
-  const requiredFields = ['doc_id', 'doc_type', 'clause_category'];
+  const requiredFields = ['doc_id', 'org_id', 'doc_type', 'clause_category'];
   for (const field of requiredFields) {
     if (existingSchema && Object.prototype.hasOwnProperty.call(existingSchema, field)) {
       continue;
@@ -476,7 +478,7 @@ export async function ensureQdrantCollection(
 export async function upsertChunksToQdrant(
   docId: string,
   chunks: PolicyChunk[]
-): Promise<{ synced: boolean; count: number; message: string }> {
+): Promise<{ synced: boolean; count: number; embeddingSource?: EmbeddingSource; message: string }> {
   const cfg = getQdrantConfig();
   if (cfg.mode !== 'QDRANT_CLOUD_REST' || !cfg.qdrantUrl) {
     return {
@@ -495,9 +497,18 @@ export async function upsertChunksToQdrant(
   const denseName = schema ? schema.denseVectorName : 'dense';
   const sparseName = schema ? schema.sparseVectorName : 'bm25';
 
-  const points = chunks.map((chunk) => {
-    const composite = `${chunk.sectionRef} ${chunk.docTitle} ${chunk.planTier} ${chunk.clauseCategory} ${chunk.text} ${chunk.keyTerms.join(' ')}`;
-    const denseVec = buildDenseVector(composite, denseDim);
+  const composites = chunks.map(
+    (chunk) =>
+      `${chunk.sectionRef} ${chunk.docTitle} ${chunk.planTier} ${chunk.clauseCategory} ${chunk.text} ${chunk.keyTerms.join(' ')}`
+  );
+  const { vectors: denseVectors, source: embeddingSource } = await embedTextsNeural(
+    composites,
+    denseDim
+  );
+
+  const points = chunks.map((chunk, idx) => {
+    const composite = composites[idx];
+    const denseVec = denseVectors[idx];
 
     let vectorPayload: number[] | Record<string, unknown>;
     if (!denseName) {
@@ -519,6 +530,8 @@ export async function upsertChunksToQdrant(
       payload: {
         chunk_id: chunk.chunkId,
         doc_id: chunk.docId ?? docId,
+        owner_id: chunk.ownerId ?? PUBLIC_CORPUS_ORG,
+        org_id: chunk.orgId ?? PUBLIC_CORPUS_ORG,
         doc_title: chunk.docTitle,
         doc_type: chunk.docType,
         clause_category: chunk.clauseCategory,
@@ -556,7 +569,8 @@ export async function upsertChunksToQdrant(
   return {
     synced: true,
     count: points.length,
-    message: `Upserted ${points.length} vectors (${denseDim}d${sparseName ? ` + ${sparseName}` : ''}) to Qdrant Cloud (${cfg.collectionName}).`,
+    embeddingSource,
+    message: `Upserted ${points.length} ${embeddingSource === 'GEMINI_EMBEDDING_2' ? 'Gemini Embedding-2' : 'hybrid'} vectors (${denseDim}d${sparseName ? ` + ${sparseName}` : ''}) to Qdrant Cloud (${cfg.collectionName}).`,
   };
 }
 
@@ -609,6 +623,8 @@ export async function scrollQdrantChunks(maxPoints = 2000): Promise<PolicyChunk[
       results.push({
         chunkId,
         docId: p.doc_id ? String(p.doc_id) : undefined,
+        ownerId: p.owner_id ? String(p.owner_id) : PUBLIC_CORPUS_ORG,
+        orgId: p.org_id ? String(p.org_id) : PUBLIC_CORPUS_ORG,
         docTitle: String(p.doc_title ?? 'Qdrant Policy Document'),
         docType: String(p.doc_type ?? 'HEALTH_POLICY') as PolicyChunk['docType'],
         clauseCategory: String(
@@ -632,7 +648,8 @@ export async function scrollQdrantChunks(maxPoints = 2000): Promise<PolicyChunk[
 }
 
 export async function deleteDocumentFromQdrant(
-  docId: string
+  docId: string,
+  orgId = PUBLIC_CORPUS_ORG
 ): Promise<{ synced: boolean; message: string }> {
   const cfg = getQdrantConfig();
   if (cfg.mode !== 'QDRANT_CLOUD_REST' || !cfg.qdrantUrl) {
@@ -649,17 +666,23 @@ export async function deleteDocumentFromQdrant(
     cfg.qdrantUrl
   ).toString();
 
+  const mustFilters: Array<Record<string, unknown>> = [
+    {
+      key: 'doc_id',
+      match: { value: docId },
+    },
+    {
+      key: 'org_id',
+      match: { value: orgId },
+    },
+  ];
+
   const res = await fetch(delUrl, {
     method: 'POST',
     headers: qdrantHeaders(cfg.qdrantApiKey),
     body: JSON.stringify({
       filter: {
-        must: [
-          {
-            key: 'doc_id',
-            match: { value: docId },
-          },
-        ],
+        must: mustFilters,
       },
     }),
     signal: AbortSignal.timeout(8000),
@@ -672,7 +695,7 @@ export async function deleteDocumentFromQdrant(
 
   return {
     synced: true,
-    message: `Deleted document vectors (${docId}) from Qdrant Cloud.`,
+    message: `Deleted document vectors (${docId}) scoped to org "${orgId}" from Qdrant Cloud.`,
   };
 }
 
@@ -680,8 +703,9 @@ export async function searchQdrantDirect(
   query: string,
   docTypeFilter: DocTypeFilter,
   categoryFilter: ClauseCategory,
-  limit = 5
-): Promise<RetrievedChunk[]> {
+  limit = 5,
+  orgId = PUBLIC_CORPUS_ORG
+): Promise<{ chunks: RetrievedChunk[]; embeddingSource: EmbeddingSource }> {
   const cfg = getQdrantConfig();
   if (cfg.mode !== 'QDRANT_CLOUD_REST' || !cfg.qdrantUrl) {
     throw new Error('Direct Qdrant REST is not configured.');
@@ -692,7 +716,20 @@ export async function searchQdrantDirect(
   const denseName = schema ? schema.denseVectorName : 'dense';
   const sparseName = schema ? schema.sparseVectorName : 'bm25';
 
-  const must: Record<string, unknown>[] = [];
+  // Enforce multi-tenant document isolation: tenant docs + shared public built-in clauses
+  const orgValues =
+    orgId === PUBLIC_CORPUS_ORG
+      ? [PUBLIC_CORPUS_ORG]
+      : [orgId, PUBLIC_CORPUS_ORG];
+
+  const must: Record<string, unknown>[] = [
+    {
+      should: orgValues.map((val) => ({
+        key: 'org_id',
+        match: { value: val },
+      })),
+    },
+  ];
   if (docTypeFilter !== 'ALL') {
     must.push({ key: 'doc_type', match: { value: docTypeFilter } });
   }
@@ -700,8 +737,9 @@ export async function searchQdrantDirect(
     must.push({ key: 'clause_category', match: { value: categoryFilter } });
   }
 
-  const filterObj = must.length > 0 ? { must } : undefined;
-  const qDense = buildDenseVector(query, denseDim);
+  const filterObj = { must };
+  const { vectors, source: embeddingSource } = await embedTextsNeural([query], denseDim);
+  const qDense = vectors[0] ?? buildDenseVector(query, denseDim);
   const qSparse = buildSparseVector(query);
 
   const queryUrl = new URL(
@@ -770,7 +808,7 @@ export async function searchQdrantDirect(
   const points = json.result?.points ?? [];
   const qTokens = new Set(tokenizeLexical(query));
 
-  return points.map((pt, idx) => {
+  const chunks: RetrievedChunk[] = points.map((pt, idx) => {
     const p = pt.payload ?? {};
     const text = String(p.text ?? '');
     const chunkTokens = tokenizeLexical(text);
@@ -783,6 +821,8 @@ export async function searchQdrantDirect(
       chunk: {
         chunkId: String(p.chunk_id ?? `QD-${idx + 1}`),
         docId: p.doc_id ? String(p.doc_id) : undefined,
+        ownerId: p.owner_id ? String(p.owner_id) : PUBLIC_CORPUS_ORG,
+        orgId: p.org_id ? String(p.org_id) : PUBLIC_CORPUS_ORG,
         docTitle: String(p.doc_title ?? 'Qdrant Policy Document'),
         docType: String(p.doc_type ?? 'HEALTH_POLICY') as PolicyChunk['docType'],
         clauseCategory: String(
@@ -802,4 +842,6 @@ export async function searchQdrantDirect(
       matchedKeywords,
     };
   });
+
+  return { chunks, embeddingSource };
 }

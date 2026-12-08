@@ -153,9 +153,13 @@ const BUILTIN_DOC_ID_MAP: Record<Exclude<DocTypeFilter, 'ALL'>, string> = {
   GROUP_LIFE: 'BUILTIN-GROUP-LIFE',
 };
 
+export const PUBLIC_CORPUS_ORG = 'PUBLIC_CORPUS';
+
 let ACTIVE_CHUNKS: PolicyChunk[] = POLICY_CORPUS.map((chunk) => ({
   ...chunk,
   docId: chunk.docId ?? BUILTIN_DOC_ID_MAP[chunk.docType],
+  ownerId: chunk.ownerId ?? PUBLIC_CORPUS_ORG,
+  orgId: chunk.orgId ?? PUBLIC_CORPUS_ORG,
 }));
 
 let INDEXED_CHUNKS: IndexedChunk[] = [];
@@ -198,29 +202,52 @@ function rebuildCorpusIndex() {
 
 rebuildCorpusIndex();
 
-export function addChunksToIndex(docId: string, chunks: PolicyChunk[]): void {
-  const tagged = chunks.map((c) => ({ ...c, docId }));
+function isChunkVisibleToOrg(chunk: PolicyChunk, orgId?: string): boolean {
+  const chunkOrg = chunk.orgId ?? PUBLIC_CORPUS_ORG;
+  if (!orgId) return chunkOrg === PUBLIC_CORPUS_ORG;
+  return chunkOrg === PUBLIC_CORPUS_ORG || chunkOrg === orgId;
+}
+
+export function addChunksToIndex(
+  docId: string,
+  chunks: PolicyChunk[],
+  orgId = PUBLIC_CORPUS_ORG,
+  ownerId = PUBLIC_CORPUS_ORG
+): void {
+  const tagged = chunks.map((c) => ({
+    ...c,
+    docId,
+    orgId: c.orgId ?? orgId,
+    ownerId: c.ownerId ?? ownerId,
+  }));
   ACTIVE_CHUNKS = ACTIVE_CHUNKS.filter((c) => c.docId !== docId).concat(tagged);
   rebuildCorpusIndex();
 }
 
-export function removeDocumentChunksFromIndex(docId: string): number {
+export function removeDocumentChunksFromIndex(docId: string, orgId?: string): number {
   const before = ACTIVE_CHUNKS.length;
-  ACTIVE_CHUNKS = ACTIVE_CHUNKS.filter((c) => c.docId !== docId);
+  ACTIVE_CHUNKS = ACTIVE_CHUNKS.filter((c) => {
+    if (c.docId !== docId) return true;
+    if (orgId && (c.orgId ?? PUBLIC_CORPUS_ORG) !== orgId && (c.orgId ?? PUBLIC_CORPUS_ORG) !== PUBLIC_CORPUS_ORG) {
+      return true;
+    }
+    return false;
+  });
   const removed = before - ACTIVE_CHUNKS.length;
   if (removed > 0) rebuildCorpusIndex();
   return removed;
 }
 
-export function getAllIndexedChunks(): PolicyChunk[] {
-  return ACTIVE_CHUNKS;
+export function getAllIndexedChunks(orgId?: string): PolicyChunk[] {
+  if (!orgId) return ACTIVE_CHUNKS;
+  return ACTIVE_CHUNKS.filter((c) => isChunkVisibleToOrg(c, orgId));
 }
 
-export function getChunksForDocument(docId: string): PolicyChunk[] {
-  return ACTIVE_CHUNKS.filter((c) => c.docId === docId);
+export function getChunksForDocument(docId: string, orgId?: string): PolicyChunk[] {
+  return ACTIVE_CHUNKS.filter((c) => c.docId === docId && isChunkVisibleToOrg(c, orgId));
 }
 
-export function getCorpusCounts(): {
+export function getCorpusCounts(orgId?: string): {
   totalChunks: number;
   countsByDocType: Record<Exclude<DocTypeFilter, 'ALL'>, number>;
 } {
@@ -230,10 +257,11 @@ export function getCorpusCounts(): {
     GROUP_LIFE: 0,
     CLAIMS_SOP: 0,
   };
-  for (const c of ACTIVE_CHUNKS) {
+  const visible = getAllIndexedChunks(orgId);
+  for (const c of visible) {
     countsByDocType[c.docType] = (countsByDocType[c.docType] ?? 0) + 1;
   }
-  return { totalChunks: ACTIVE_CHUNKS.length, countsByDocType };
+  return { totalChunks: visible.length, countsByDocType };
 }
 
 export function getIdf(term: string): number {
@@ -348,14 +376,16 @@ export function retrieveChunks(
   mode: Exclude<RetrievalMode, 'LIVE_QDRANT'>,
   categoryFilter: ClauseCategory = 'ALL',
   limit = 5,
-  docTypeFilter: DocTypeFilter = 'ALL'
+  docTypeFilter: DocTypeFilter = 'ALL',
+  orgId?: string
 ): RetrievedChunk[] {
   const candidates = INDEXED_CHUNKS.filter((item) => {
     const catOk =
       categoryFilter === 'ALL' || item.chunk.clauseCategory === categoryFilter;
     const docOk =
       docTypeFilter === 'ALL' || item.chunk.docType === docTypeFilter;
-    return catOk && docOk;
+    const orgOk = isChunkVisibleToOrg(item.chunk, orgId);
+    return catOk && docOk && orgOk;
   });
 
   if (candidates.length === 0) return [];
@@ -449,7 +479,8 @@ export function retrieveMultiQueryChunks(
   mode: Exclude<RetrievalMode, 'LIVE_QDRANT'>,
   categoryFilter: ClauseCategory = 'ALL',
   limit = 5,
-  docTypeFilter: DocTypeFilter = 'ALL'
+  docTypeFilter: DocTypeFilter = 'ALL',
+  orgId?: string
 ): RetrievedChunk[] {
   const cleanQueries = queries.map((q) => q.trim()).filter(Boolean);
   if (cleanQueries.length <= 1) {
@@ -458,7 +489,8 @@ export function retrieveMultiQueryChunks(
       mode,
       categoryFilter,
       limit,
-      docTypeFilter
+      docTypeFilter,
+      orgId
     );
   }
 
@@ -473,7 +505,7 @@ export function retrieveMultiQueryChunks(
   >();
 
   for (const subQ of cleanQueries) {
-    const subResults = retrieveChunks(subQ, mode, categoryFilter, 8, docTypeFilter);
+    const subResults = retrieveChunks(subQ, mode, categoryFilter, 8, docTypeFilter, orgId);
     subResults.forEach((rc, idx) => {
       const rrfDelta = 1 / (60 + idx + 1);
       const existing = merged.get(rc.chunk.chunkId);
