@@ -6,6 +6,11 @@ import type {
   RetrievedChunk,
 } from '../types/rag.js';
 
+import {
+  formatReadableDocTitle,
+  isLowValueBoilerplateChunk,
+} from './hybridEngine.js';
+
 interface GroundedSynthesisResult {
   coverageSufficiency: 'FULL' | 'PARTIAL' | 'INSUFFICIENT';
   unsupportedWarning: string | null;
@@ -31,55 +36,137 @@ function getGeminiClient(): GoogleGenAI | null {
 function formatFriendlyGeminiError(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-    return 'Gemini API daily free-tier quota reached; displaying deterministic clause-grounded synthesis.';
+    return 'Gemini API daily free-tier quota reached; displaying clause-grounded summary.';
   }
   if (msg.includes('503') || msg.includes('UNAVAILABLE')) {
-    return 'Gemini API temporarily busy; displaying deterministic clause-grounded synthesis.';
+    return 'Gemini API temporarily busy; displaying clause-grounded summary.';
   }
-  return 'Gemini synthesis unavailable; displaying deterministic clause-grounded synthesis.';
+  return 'Live synthesis unavailable; displaying clause-grounded summary.';
+}
+
+const QUERY_STOPWORDS = new Set([
+  'covered', 'cover', 'coverage', 'policy', 'policies', 'under', 'section',
+  'what', 'when', 'does', 'with', 'from', 'that', 'this', 'have', 'they',
+  'their', 'there', 'which', 'immediately', 'period', 'waiting', 'explain',
+  'tell', 'about', 'rules', 'rule', 'between', 'compare',
+]);
+
+function extractClauseBody(rawText: string): string {
+  // Strip leading "Section 4.2(b) Title Here: " prefix for cleaner executive prose
+  const stripped = rawText
+    .replace(
+      /^(?:Section|Clause|Article)\s+\d+(?:\.\d+)*(?:\([a-z0-9]+\))?\s+[^:.]{3,75}:\s*/i,
+      ''
+    )
+    .trim();
+  return stripped || rawText.trim();
+}
+
+function normalizeDurationLabel(text: string): string | null {
+  const numericParen = text.match(
+    /\b(?:thirty|sixty|ninety|ten|twelve|one hundred eighty)\s*\((\d+)\)\s*(day|days|month|months|year|years)\b/i
+  );
+  if (numericParen) {
+    const unit = numericParen[2].replace(/s$/i, '').toLowerCase();
+    return `${numericParen[1]}-${unit}`;
+  }
+  const plain = text.match(/\b(\d+)[\s-]*(day|days|month|months|year|years)\b/i);
+  if (plain) {
+    const unit = plain[2].replace(/s$/i, '').toLowerCase();
+    return `${plain[1]}-${unit}`;
+  }
+  return null;
+}
+
+function trimToSentences(text: string, maxChars = 380): string {
+  const sentences = text
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (sentences.length === 0) return text.slice(0, maxChars);
+
+  let out = sentences[0];
+  for (let i = 1; i < sentences.length; i++) {
+    if ((out + ' ' + sentences[i]).length <= maxChars) {
+      out += ' ' + sentences[i];
+    } else {
+      break;
+    }
+  }
+  if (out.length > maxChars + 80) {
+    return `${out.slice(0, maxChars).replace(/\s+\S*$/, '')}…`;
+  }
+  return out;
 }
 
 function buildDeterministicFallback(
   query: string,
   chunks: RetrievedChunk[],
-  reason: string
+  _reason: string
 ): GroundedSynthesisResult {
   if (chunks.length === 0) {
     return {
       coverageSufficiency: 'INSUFFICIENT',
-      unsupportedWarning: `${reason} No matching policy chunks were found for "${query}".`,
+      unsupportedWarning: `No matching policy clauses were found for "${query}".`,
       summaryText:
         'No matching policy clauses were retrieved within the selected filter scope.',
       segments: [
         {
-          text: 'No matching policy clauses were retrieved within the selected filter scope. Broaden the document or category filter or rephrase the query.',
+          text: 'No matching policy clauses were found in the active policy scope. Try clearing filters in the left rail or rephrasing your question.',
           citationNumbers: [],
         },
       ],
     };
   }
 
-  const top = chunks[0];
-  const second = chunks[1];
   const queryWords = query
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w.length >= 4 && !['covered', 'cover', 'policy', 'under', 'section', 'what', 'when', 'does', 'with', 'from', 'that', 'this', 'have', 'they', 'their', 'there', 'which'].includes(w));
+    .filter((w) => w.length >= 4 && !QUERY_STOPWORDS.has(w));
 
-  const combinedText = `${top.chunk.text} ${second?.chunk.text ?? ''}`.toLowerCase();
-  const matchedQueryWords = queryWords.filter((w) => combinedText.includes(w));
-  const overlapRatio = queryWords.length > 0 ? matchedQueryWords.length / queryWords.length : 1;
+  const indexed = chunks.map((rc, idx) => {
+    const citeNum = idx + 1;
+    const isBoilerplate = isLowValueBoilerplateChunk(rc.chunk.text);
+    const bodyLower = `${rc.chunk.sectionRef} ${rc.chunk.text}`.toLowerCase();
+    const matchedWords = queryWords.filter((w) => bodyLower.includes(w));
+    const exactPhraseHit = rc.matchedKeywords.length;
+    const relevanceScore =
+      (isBoilerplate ? -100 : 0) +
+      matchedWords.length * 3 +
+      exactPhraseHit * 1.5 +
+      rc.rerankScore;
+    return { rc, citeNum, isBoilerplate, matchedWords, relevanceScore };
+  });
+
+  const substantive = indexed.filter((item) => !item.isBoilerplate);
+  const candidates = (substantive.length > 0 ? substantive : indexed).sort(
+    (a, b) => b.relevanceScore - a.relevanceScore
+  );
+
+  const lead = candidates[0];
+  const runnerUp = candidates.find(
+    (c) =>
+      c.citeNum !== lead.citeNum &&
+      !c.isBoilerplate &&
+      (c.matchedWords.length > 0 || c.rc.matchedKeywords.length > 0) &&
+      c.rc.rerankScore >= 0.32
+  );
+
+  const leadBodyLower = lead.rc.chunk.text.toLowerCase();
+  const qLower = query.toLowerCase();
+  const topWordsRatio =
+    queryWords.length > 0 ? lead.matchedWords.length / queryWords.length : 1;
 
   const isInsufficient =
-    (top.matchedKeywords.length === 0 && overlapRatio < 0.35) ||
-    (queryWords.length >= 2 && overlapRatio < 0.25);
+    lead.isBoilerplate ||
+    (lead.rc.matchedKeywords.length === 0 && topWordsRatio < 0.35) ||
+    (queryWords.length >= 2 && lead.matchedWords.length === 0);
 
   const topIsExclusion =
-    top.chunk.clauseCategory === 'Exclusions' ||
-    second?.chunk.clauseCategory === 'Exclusions' ||
-    /\b(excluded|strictly excluded|non-payable|zero indemnity|time-barred)\b/i.test(
-      `${top.chunk.text} ${second?.chunk.text ?? ''}`
+    lead.rc.chunk.clauseCategory === 'Exclusions' ||
+    /\b(excluded|strictly excluded|non-payable|zero indemnity|time-barred|not eligible|ineligible)\b/i.test(
+      lead.rc.chunk.text
     );
 
   const coverageSufficiency: 'FULL' | 'PARTIAL' | 'INSUFFICIENT' = isInsufficient
@@ -88,24 +175,84 @@ function buildDeterministicFallback(
       ? 'PARTIAL'
       : 'FULL';
 
-  const segments: GroundedAnswerSegment[] = [
-    {
-      text: `${top.chunk.docTitle} (${top.chunk.sectionRef}, Page ${top.chunk.page}) states: ${top.chunk.text}`,
-      citationNumbers: [1],
-    },
-  ];
-  if (second) {
+  const leadDocTitle = formatReadableDocTitle(lead.rc.chunk.docTitle);
+  const leadSec = lead.rc.chunk.sectionRef;
+  const leadPage = lead.rc.chunk.page;
+  const leadCleanBody = extractClauseBody(lead.rc.chunk.text);
+
+  const asksWaitingOrImmediate =
+    /\b(immediately|waiting period|how soon|day 1|straight away|right away)\b/i.test(
+      qLower
+    );
+  const asksYesNoCoverage =
+    /^(?:is|are|can|does|do|will|would)\b/i.test(qLower.trim());
+
+  const duration = normalizeDurationLabel(lead.rc.chunk.text);
+  const mentionsWaiting = /\bwaiting period\b/i.test(leadBodyLower);
+  const saysImmediateDay1 =
+    /\b(?:without a waiting period|from day 1|immediately without)\b/i.test(
+      leadBodyLower
+    );
+
+  const segments: GroundedAnswerSegment[] = [];
+
+  if (isInsufficient) {
     segments.push({
-      text: `Related guidance in ${second.chunk.docTitle} (${second.chunk.sectionRef}, Page ${second.chunk.page}): ${second.chunk.text}`,
-      citationNumbers: [2],
+      text: `No direct policy rule was found for this specific question. The closest indexed wording is ${leadSec} in ${leadDocTitle} (p. ${leadPage}), which should be checked manually before adjudication.`,
+      citationNumbers: [lead.citeNum],
     });
+  } else if (asksWaitingOrImmediate && mentionsWaiting && duration && !saysImmediateDay1) {
+    segments.push({
+      text: `No — not covered immediately. A ${duration} waiting period applies under ${leadSec} of ${leadDocTitle} (Page ${leadPage}).`,
+      citationNumbers: [lead.citeNum],
+    });
+    segments.push({
+      text: trimToSentences(leadCleanBody, 300),
+      citationNumbers: [lead.citeNum],
+    });
+  } else if (asksWaitingOrImmediate && saysImmediateDay1) {
+    segments.push({
+      text: `Yes — covered immediately from Day 1 without a waiting period under ${leadSec} of ${leadDocTitle} (Page ${leadPage}).`,
+      citationNumbers: [lead.citeNum],
+    });
+    segments.push({
+      text: trimToSentences(leadCleanBody, 280),
+      citationNumbers: [lead.citeNum],
+    });
+  } else if (asksYesNoCoverage && topIsExclusion) {
+    segments.push({
+      text: `No — this falls under an exclusion or restriction in ${leadSec} of ${leadDocTitle} (Page ${leadPage}).`,
+      citationNumbers: [lead.citeNum],
+    });
+    segments.push({
+      text: trimToSentences(leadCleanBody, 280),
+      citationNumbers: [lead.citeNum],
+    });
+  } else {
+    segments.push({
+      text: `${leadSec} (${leadDocTitle}, p. ${leadPage}): ${trimToSentences(leadCleanBody, 260)}`,
+      citationNumbers: [lead.citeNum],
+    });
+  }
+
+  if (!isInsufficient && runnerUp) {
+    const secondTitle = formatReadableDocTitle(runnerUp.rc.chunk.docTitle);
+    const secondBody = extractClauseBody(runnerUp.rc.chunk.text);
+    const secondSummary = trimToSentences(secondBody, 210);
+    if (secondSummary && secondSummary !== segments[segments.length - 1]?.text) {
+      segments.push({
+        text: `Related rule — ${runnerUp.rc.chunk.sectionRef} (${secondTitle}, p. ${runnerUp.rc.chunk.page}): ${secondSummary}`,
+        citationNumbers: [runnerUp.citeNum],
+      });
+    }
   }
 
   let unsupportedWarning: string | null = null;
   if (coverageSufficiency === 'INSUFFICIENT') {
-    unsupportedWarning = `${reason} The retrieved clauses do not directly cover "${query}" — verify policy schedules before adjudication.`;
+    unsupportedWarning =
+      'The retrieved policy clauses do not directly confirm coverage for this scenario. Verify full policy schedules before adjudicating.';
   } else if (coverageSufficiency === 'PARTIAL') {
-    unsupportedWarning = `${reason} Cited clauses (${top.chunk.sectionRef}${second ? `, ${second.chunk.sectionRef}` : ''}) indicate an exclusion or conditional restriction for "${query}".`;
+    unsupportedWarning = `Exclusion or conditional restriction applies under ${leadSec}${runnerUp ? ` / ${runnerUp.rc.chunk.sectionRef}` : ''}. Review exact source wording on the right before approving.`;
   }
 
   return {
@@ -227,32 +374,41 @@ export async function synthesizeGroundedAnswer(
     };
   }
 
-  const evidenceBlock = chunks
+  const cleanEvidenceChunks = chunks
+    .map((rc, idx) => ({ rc, origCiteNum: idx + 1 }))
+    .filter(({ rc }) => !isLowValueBoilerplateChunk(rc.chunk.text));
+  const usableEvidence =
+    cleanEvidenceChunks.length > 0
+      ? cleanEvidenceChunks
+      : chunks.map((rc, idx) => ({ rc, origCiteNum: idx + 1 }));
+
+  const evidenceBlock = usableEvidence
     .map(
-      (rc, idx) =>
-        `[${idx + 1}] chunkId=${rc.chunk.chunkId} | Document="${rc.chunk.docTitle}" | Section="${rc.chunk.sectionRef}" | Page=${rc.chunk.page} | Tier="${rc.chunk.planTier}" | Category="${rc.chunk.clauseCategory}"\nClause Text: ${rc.chunk.text}`
+      ({ rc, origCiteNum }) =>
+        `[${origCiteNum}] chunkId=${rc.chunk.chunkId} | Document="${formatReadableDocTitle(rc.chunk.docTitle)}" | Section="${rc.chunk.sectionRef}" | Page=${rc.chunk.page} | Tier="${rc.chunk.planTier}" | Category="${rc.chunk.clauseCategory}"\nClause Text: ${rc.chunk.text}`
     )
     .join('\n\n');
 
-  const prompt = `You are a strict insurance claims and policy adjudication analyst.
-Answer the user's query ONLY using facts directly stated in the retrieved policy chunks [1]..[${chunks.length}] below.
+  const prompt = `You are a senior insurance claims adjudication analyst writing a concise executive ruling for a claims officer.
+Answer the user's question directly and clearly using ONLY facts explicitly stated in the retrieved policy chunks below.
 
-USER QUERY:
+USER QUESTION:
 "${query}"
 
 RETRIEVED POLICY CHUNKS:
 ${evidenceBlock}
 
-STRICT GROUNDING RULES:
-1. State ONLY facts explicitly supported by [1]..[${chunks.length}]. Do NOT invent coverage limits, waiting periods, or exclusions not present in the chunks.
-2. Break your answer into 2 to 4 concise segments. Every factual segment MUST include exact citationNumbers (integers 1..${chunks.length}) referencing the chunk(s) that prove it.
-3. Explicitly cite section references and plan tiers where present (e.g., "Under Section 4.2(b)...").
-4. Set coverageSufficiency to:
-   - "FULL" ONLY when the retrieved chunks directly confirm coverage or clearly define an eligible policy rule without an exclusion denial.
-   - "PARTIAL" whenever the requested item or treatment is EXCLUDED, denied, conditional, or only partially covered (for example, cosmetic dental implants or elective aesthetic procedures that are excluded under Sections 5.4 / 6.1).
-   - "INSUFFICIENT" if the retrieved chunks do NOT address or mention the requested item at all (for example, cryptocurrency wallet theft or an unindexed risk).
-5. Whenever coverageSufficiency is "PARTIAL" or "INSUFFICIENT", populate unsupportedWarning with a clear, plain-language warning explaining the exclusion, missing coverage, or unverified claim. If "FULL", set unsupportedWarning to null.
-6. Provide summaryText as a cohesive plain-language ruling suitable for speech narration.`;
+STRICT PACKAGING & GROUNDING RULES:
+1. Segment 1 MUST be a crisp, direct bottom-line answer to the question (e.g. "No — pre-existing essential hypertension (ICD-10 I10) is not covered immediately; a 90-day waiting period applies under Section 4.2(b)." or "Yes — ..."). Never open with "Document X states:" or copy-paste a raw clause verbatim.
+2. Add 1 to 2 short supporting segments covering exact terms, waiting periods, KES limits, ICD-10 codes, or related exceptions—do NOT copy full clause paragraphs because the full wording is shown beside your answer.
+3. Completely ignore any chunk that looks like a Table of Contents, foreword, or front-matter index. Only cite substantive clauses.
+4. Every segment MUST include exact citationNumbers matching the [N] bracket numbers of the chunks used.
+5. Set coverageSufficiency to:
+   - "FULL" ONLY when retrieved chunks directly confirm coverage or clearly establish the governing policy rule without an exclusion denial.
+   - "PARTIAL" whenever the requested item or treatment is EXCLUDED, denied, conditional, or subject to partial limits.
+   - "INSUFFICIENT" if retrieved chunks do NOT address the requested item at all.
+6. Whenever coverageSufficiency is "PARTIAL" or "INSUFFICIENT", set unsupportedWarning to a short plain-English adjudication note. Otherwise set it to null.
+7. Provide summaryText as a clean 2-3 sentence summary suitable for reading aloud.`;
 
   try {
     const response = await generateWithRetry(ai, {

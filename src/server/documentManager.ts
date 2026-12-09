@@ -9,9 +9,11 @@ import type {
 } from '../types/rag.js';
 import {
   addChunksToIndex,
+  formatReadableDocTitle,
   getAllIndexedChunks,
   getChunksForDocument,
   getCorpusCounts,
+  isLowValueBoilerplateChunk,
   PUBLIC_CORPUS_ORG,
   removeDocumentChunksFromIndex,
 } from './hybridEngine.js';
@@ -291,6 +293,9 @@ function chunkPagesIntoClauses(params: {
           : `Section ${pageNum}.${seq}`;
 
       const cleanText = textBlock.replace(/^#{1,3}\s+/, '').trim();
+      if (isLowValueBoilerplateChunk(cleanText)) {
+        continue;
+      }
       const shortPrefix = docId.replace(/[^A-Z0-9]/gi, '').slice(0, 8).toUpperCase();
 
       chunks.push({
@@ -462,7 +467,7 @@ export async function startDocumentUploadJob(input: {
     .toUpperCase()}`;
 
   const now = new Date().toISOString();
-  const docTitle = input.docTitle.trim() || input.fileName;
+  const docTitle = formatReadableDocTitle(input.docTitle.trim() || input.fileName);
   const planTier = input.planTier.trim() || 'ALL TIERS';
 
   const initialRecord: DocumentRecord = {

@@ -119,24 +119,24 @@ export const PolicyDocumentViewer: React.FC<PolicyDocumentViewerProps> = ({
   return (
     <div className="space-y-4">
       {/* Document Viewer Header */}
-      <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200">
+      <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
         <div className="flex items-center gap-2 min-w-0">
           <BookOpen className="w-4 h-4 text-[#4F46E5] shrink-0" />
           <h3 className="text-xs font-semibold text-[#0F172A] truncate">
-            Official Policy Document Viewer
+            Source Policy Wording
           </h3>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
           <span className="text-[11px] font-mono text-slate-500 tabular-nums mr-1">
-            Clause {currentCiteNum} of {chunks.length}
+            {currentCiteNum} / {chunks.length}
           </span>
           <button
             type="button"
             onClick={() => handleStep(safeIdx - 1)}
             disabled={safeIdx === 0}
             aria-label="Previous policy clause"
-            className="p-1.5 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+            className="p-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
           >
             <ChevronLeft className="w-3.5 h-3.5" />
           </button>
@@ -145,40 +145,41 @@ export const PolicyDocumentViewer: React.FC<PolicyDocumentViewerProps> = ({
             onClick={() => handleStep(safeIdx + 1)}
             disabled={safeIdx >= chunks.length - 1}
             aria-label="Next policy clause"
-            className="p-1.5 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+            className="p-1 rounded border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
           >
             <ChevronRight className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
-      {/* Quick Jump Clause Index */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-        {chunks.map((rc, idx) => {
-          const num = idx + 1;
-          const isCurrent = idx === safeIdx;
-          return (
-            <button
-              key={rc.chunk.chunkId}
-              type="button"
-              onClick={() => handleStep(idx)}
-              className={`px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                isCurrent
-                  ? 'border-[#4F46E5] bg-indigo-50 text-[#4F46E5] font-semibold'
-                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              <span className="font-mono tabular-nums mr-1">[{num}]</span>
-              <span>{rc.chunk.sectionRef}</span>
-            </button>
-          );
-        })}
-      </div>
+      {/* Single Clean Clause Index */}
+      {chunks.length > 1 && (
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+          {chunks.map((rc, idx) => {
+            const num = idx + 1;
+            const isCurrent = idx === safeIdx;
+            return (
+              <button
+                key={rc.chunk.chunkId}
+                type="button"
+                onClick={() => handleStep(idx)}
+                className={`px-2.5 py-1 text-xs rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isCurrent
+                    ? 'bg-indigo-50 text-[#4F46E5] font-semibold'
+                    : 'text-slate-500 hover:bg-slate-100 hover:text-[#0F172A]'
+                }`}
+              >
+                <span className="font-mono tabular-nums mr-1">[{num}]</span>
+                <span>{rc.chunk.sectionRef}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
-      {/* Primary Styled Policy Page Sheet */}
-      <article className="border border-[#E2E8F0] rounded-lg bg-[#F8FAFC]/60 overflow-hidden">
-        {/* Document Metadata Sheet Bar */}
-        <div className="bg-white px-5 py-3.5 border-b border-[#E2E8F0] flex items-start justify-between gap-3">
+      {/* Primary Policy Excerpt Sheet */}
+      <article className="border border-[#E2E8F0] rounded-lg bg-white overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
               <span>{DOC_FRIENDLY_NAME[current.chunk.docType] ?? current.chunk.docType}</span>
@@ -188,17 +189,18 @@ export const PolicyDocumentViewer: React.FC<PolicyDocumentViewerProps> = ({
               <span>{current.chunk.clauseCategory}</span>
             </div>
             <h4 className="mt-1 text-sm font-semibold text-[#0F172A]">
-              {current.chunk.docTitle}
+              {current.chunk.docTitle.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim()}
             </h4>
           </div>
 
           <button
             type="button"
             onClick={() => onTogglePin(current)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            title="Compare this clause alongside other pinned clauses"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               isPinned
                 ? 'bg-indigo-50 border-indigo-200 text-[#4F46E5]'
-                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:text-[#0F172A]'
             }`}
           >
             {isPinned ? (
@@ -209,71 +211,25 @@ export const PolicyDocumentViewer: React.FC<PolicyDocumentViewerProps> = ({
             ) : (
               <>
                 <Pin className="w-3.5 h-3.5" />
-                <span>Add to Matrix</span>
+                <span>Compare</span>
               </>
             )}
           </button>
         </div>
 
-        {/* Formal Policy Wording Excerpt */}
-        <div className="p-5 bg-white space-y-4">
-          <div className="flex items-center justify-between text-xs">
+        <div className="p-5 space-y-3.5">
+          <div className="flex items-center justify-between text-xs text-slate-500">
             <span className="font-mono font-semibold text-[#4F46E5] tabular-nums">
               [{currentCiteNum}] {current.chunk.sectionRef}
             </span>
-            <span className="text-slate-500">Plan Tiers: {current.chunk.planTier}</span>
+            <span>Plan Tiers: {current.chunk.planTier}</span>
           </div>
 
           <p className="text-[14px] leading-[1.75] text-slate-800">
             {highlightPassage(current.chunk.text, current.matchedKeywords)}
           </p>
-
-          <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-            <span>Verified handbook excerpt</span>
-            <span className="tabular-nums">
-              Page {current.chunk.page} · {current.chunk.sectionRef}
-            </span>
-          </div>
         </div>
       </article>
-
-      {/* Secondary Supporting Clauses Quick List */}
-      {chunks.length > 1 && (
-        <div className="space-y-1.5 pt-1">
-          <div className="text-[11px] font-semibold text-slate-500">
-            Other Cited Clauses in This Check
-          </div>
-          <div className="divide-y divide-slate-100 border border-[#E2E8F0] rounded-lg bg-white">
-            {chunks.map((rc, idx) => {
-              if (idx === safeIdx) return null;
-              const num = idx + 1;
-              return (
-                <button
-                  key={rc.chunk.chunkId}
-                  type="button"
-                  onClick={() => handleStep(idx)}
-                  className="w-full text-left px-3.5 py-2.5 hover:bg-slate-50 transition-colors flex items-start justify-between gap-3 cursor-pointer"
-                >
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-[#0F172A] truncate">
-                      <span className="font-mono text-[#4F46E5] tabular-nums mr-1.5">
-                        [{num}]
-                      </span>
-                      {rc.chunk.sectionRef} · {rc.chunk.docTitle}
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-                      {rc.chunk.text}
-                    </p>
-                  </div>
-                  <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
-                    p. {rc.chunk.page}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
     </div>
   );
 };

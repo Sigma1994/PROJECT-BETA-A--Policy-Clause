@@ -386,7 +386,7 @@ async function createApp() {
         .createHash('sha256')
         .update(`${orgId}:${corpusVersion}:${mode}:${docTypeFilter}:${categoryFilter}:${query}`)
         .digest('hex');
-      const cacheKey = `search:v2:${queryHash}`;
+      const cacheKey = `search:v3:${queryHash}`;
 
       const cached = await getCachedJson<SearchResponse>(cacheKey);
       if (cached) {

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
@@ -23,8 +23,13 @@ export const ExplainablePipeline: React.FC<ExplainablePipelineProps> = ({
   result,
   loading,
 }) => {
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(audience === 'END_USER');
   const [selectedStage, setSelectedStage] = useState<number | null>(null);
+
+  useEffect(() => {
+    setCollapsed(audience === 'END_USER');
+    setSelectedStage(null);
+  }, [audience]);
 
   const trace = result?.pipelineTrace;
   const chunks = result?.retrievedChunks ?? [];
@@ -179,17 +184,26 @@ export const ExplainablePipeline: React.FC<ExplainablePipelineProps> = ({
 
   return (
     <section className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
-      <div className="px-4 py-2 border-b border-slate-100 flex items-center justify-between gap-3">
+      <div
+        className={`px-4 py-2.5 flex items-center justify-between gap-3 ${
+          !collapsed ? 'border-b border-slate-100' : ''
+        }`}
+      >
         <button
           type="button"
           onClick={() => setCollapsed((prev) => !prev)}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F172A] hover:text-[#4F46E5] transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-[#0F172A] transition-colors cursor-pointer"
         >
-          <span>
+          <span className="font-semibold text-[#0F172A]">
             {audience === 'END_USER'
-              ? 'Verification Flow'
+              ? 'How this was checked'
               : 'Explainable Hybrid RAG Trace'}
           </span>
+          {audience === 'END_USER' && collapsed && (
+            <span className="hidden sm:inline text-slate-400 font-normal">
+              · {trace ? `${trace.corpusSearched} clauses scanned` : '4-step verification'}
+            </span>
+          )}
           {collapsed ? (
             <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
           ) : (
@@ -200,9 +214,9 @@ export const ExplainablePipeline: React.FC<ExplainablePipelineProps> = ({
         {result && (
           <span className="text-[11px] font-mono tabular-nums text-slate-500">
             {loading
-              ? 'Tracing...'
+              ? 'Checking...'
               : audience === 'END_USER'
-                ? `Completed in ${(result.latencyMs / 1000).toFixed(1)}s`
+                ? `${(result.latencyMs / 1000).toFixed(1)}s`
                 : `${result.latencyMs} ms total · ${trace?.retrievalMs ?? 0} ms retrieval · ${trace?.synthesisMs ?? 0} ms synthesis${result.cacheHit ? ' · CACHE HIT' : ''}${result.embeddingSource === 'GEMINI_EMBEDDING_2' ? ' · Gemini Embedding-2' : ''}`}
           </span>
         )}

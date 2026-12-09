@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowRight,
   BarChart3,
   BookOpen,
   ChevronDown,
   Database,
   FolderKanban,
   Info,
+  Loader2,
   LogIn,
   LogOut,
   Menu,
@@ -551,7 +553,7 @@ function AppShell() {
               </nav>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() =>
@@ -559,10 +561,10 @@ function AppShell() {
                     workspaceView === 'DOCUMENTS' ? lastDeskView : 'DOCUMENTS'
                   )
                 }
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   workspaceView === 'DOCUMENTS'
-                    ? 'border-[#4F46E5] bg-indigo-50 text-[#4F46E5]'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    ? 'bg-indigo-50 text-[#4F46E5]'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-[#0F172A]'
                 }`}
               >
                 <FolderKanban className="w-3.5 h-3.5 text-[#4F46E5]" />
@@ -576,10 +578,10 @@ function AppShell() {
                     workspaceView === 'ABOUT' ? lastDeskView : 'ABOUT'
                   )
                 }
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   workspaceView === 'ABOUT'
-                    ? 'border-[#4F46E5] bg-indigo-50 text-[#4F46E5]'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    ? 'bg-indigo-50 text-[#4F46E5]'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-[#0F172A]'
                 }`}
               >
                 <Info className="w-3.5 h-3.5 text-[#4F46E5]" />
@@ -596,7 +598,7 @@ function AppShell() {
                     fetchQdrantStatus(true);
                   }}
                   title={qdrantStatus?.statusMessage}
-                  className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Database className="w-3.5 h-3.5 text-slate-500" />
                   <span>
@@ -665,29 +667,54 @@ function AppShell() {
                 onSubmit={handleSearchSubmit}
                 className="flex flex-wrap sm:flex-nowrap items-center gap-2.5"
               >
-                <div className="relative flex-1 min-w-[220px]">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <div className="flex-1 min-w-[240px] h-11 flex items-center gap-2 pl-3.5 pr-1.5 bg-[#F8FAFC] border border-slate-200 rounded-lg focus-within:bg-white focus-within:border-[#4F46E5] focus-within:ring-2 focus-within:ring-indigo-500/15 transition-colors">
+                  <Search className="w-4 h-4 text-slate-400 shrink-0 pointer-events-none" />
                   <input
                     type="text"
                     value={queryInput}
                     onChange={(e) => setQueryInput(e.target.value)}
                     placeholder={
                       workspaceView === 'END_USER'
-                        ? 'Ask about waiting periods, covered treatments, benefit limits, exclusions, or claims rules...'
-                        : 'Search policy sections, ICD-10 codes (e.g. E11.9), waiting periods, exclusions, or KES tier limits...'
+                        ? 'Ask a claims, waiting period, or policy coverage question...'
+                        : 'Search policy sections, ICD-10 codes (e.g. E11.9), waiting periods, or KES tier limits...'
                     }
-                    className="w-full h-10 pl-10 pr-9 text-sm bg-[#F8FAFC] border border-slate-200 rounded-md text-[#0F172A] placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-[#4F46E5]"
+                    className="flex-1 min-w-0 h-full bg-transparent text-sm text-[#0F172A] placeholder:text-slate-400 focus:outline-none"
                   />
                   {queryInput && (
                     <button
                       type="button"
                       onClick={() => setQueryInput('')}
                       aria-label="Clear search query"
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      className="p-1.5 text-slate-400 hover:text-slate-700 rounded-md transition-colors cursor-pointer shrink-0"
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
                   )}
+                  <button
+                    type="submit"
+                    disabled={searchLoading || !queryInput.trim()}
+                    aria-label={
+                      workspaceView === 'END_USER'
+                        ? 'Submit policy check'
+                        : 'Search policy clauses'
+                    }
+                    title={
+                      workspaceView === 'END_USER'
+                        ? 'Check policy (Enter)'
+                        : 'Search clauses (Enter)'
+                    }
+                    className={`h-8 w-8 rounded-md inline-flex items-center justify-center transition-colors shrink-0 ${
+                      queryInput.trim() && !searchLoading
+                        ? 'bg-[#4F46E5] text-white hover:bg-indigo-700 cursor-pointer'
+                        : 'bg-slate-200/80 text-slate-400 cursor-not-allowed'
+                    }`}
+                  >
+                    {searchLoading ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <ArrowRight className="w-4 h-4" />
+                    )}
+                  </button>
                 </div>
 
                 {/* Quick Prompts Popover */}
@@ -696,7 +723,7 @@ function AppShell() {
                     type="button"
                     onClick={() => setPromptsOpen((prev) => !prev)}
                     aria-expanded={promptsOpen}
-                    className="h-10 inline-flex items-center gap-1.5 px-3 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="h-11 inline-flex items-center gap-1.5 px-3 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Sparkles className="w-3.5 h-3.5 text-[#4F46E5]" />
                     <span>Quick Prompts</span>
@@ -730,18 +757,6 @@ function AppShell() {
                     </div>
                   )}
                 </div>
-
-                <button
-                  type="submit"
-                  disabled={searchLoading || !queryInput.trim()}
-                  className="h-10 px-4 text-xs sm:text-sm font-medium rounded-md bg-[#4F46E5] text-white hover:bg-indigo-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {searchLoading
-                    ? 'Checking...'
-                    : workspaceView === 'END_USER'
-                      ? 'Check Policy'
-                      : 'Search Clauses'}
-                </button>
               </form>
             </div>
           )}

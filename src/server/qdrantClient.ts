@@ -8,7 +8,9 @@ import type {
 } from '../types/rag.js';
 import {
   computeConceptVector,
+  formatReadableDocTitle,
   getIdf,
+  isLowValueBoilerplateChunk,
   PUBLIC_CORPUS_ORG,
   tokenizeLexical,
 } from './hybridEngine.js';
@@ -625,7 +627,7 @@ export async function scrollQdrantChunks(maxPoints = 2000): Promise<PolicyChunk[
         docId: p.doc_id ? String(p.doc_id) : undefined,
         ownerId: p.owner_id ? String(p.owner_id) : PUBLIC_CORPUS_ORG,
         orgId: p.org_id ? String(p.org_id) : PUBLIC_CORPUS_ORG,
-        docTitle: String(p.doc_title ?? 'Qdrant Policy Document'),
+        docTitle: formatReadableDocTitle(String(p.doc_title ?? 'Qdrant Policy Document')),
         docType: String(p.doc_type ?? 'HEALTH_POLICY') as PolicyChunk['docType'],
         clauseCategory: String(
           p.clause_category ?? 'Outpatient/Inpatient Limits'
@@ -750,6 +752,7 @@ export async function searchQdrantDirect(
     cfg.qdrantUrl
   ).toString();
 
+  const candidateLimit = Math.max(limit * 4, 20);
   const requestBody =
     denseName && sparseName
       ? {
@@ -758,24 +761,24 @@ export async function searchQdrantDirect(
               query: qDense,
               using: denseName,
               filter: filterObj,
-              limit: 15,
+              limit: Math.max(candidateLimit, 20),
             },
             {
               query: qSparse,
               using: sparseName,
               filter: filterObj,
-              limit: 15,
+              limit: Math.max(candidateLimit, 20),
             },
           ],
           query: { fusion: 'rrf' },
-          limit,
+          limit: candidateLimit,
           with_payload: true,
         }
       : {
           query: qDense,
           ...(denseName ? { using: denseName } : {}),
           filter: filterObj,
-          limit,
+          limit: candidateLimit,
           with_payload: true,
         };
 
@@ -809,42 +812,87 @@ export async function searchQdrantDirect(
   };
 
   const points = json.result?.points ?? [];
-  const qTokens = new Set(tokenizeLexical(query));
+  const qLower = query.toLowerCase();
+  const qTokens = Array.from(new Set(tokenizeLexical(query)));
+  const qTokenSet = new Set(qTokens);
+  const secMatches = qLower.match(/\b\d+\.\d+(?:\([a-z]\))?/g) ?? [];
+  const icdMatches = qLower.match(/\b[a-z]\d{2}(?:\.\d+)?\b/g) ?? [];
 
-  const chunks: RetrievedChunk[] = points.map((pt, idx) => {
+  const mapped = points.map((pt) => {
     const p = pt.payload ?? {};
     const text = String(p.text ?? '');
-    const chunkTokens = tokenizeLexical(text);
-    const matchedKeywords = Array.from(
-      new Set(chunkTokens.filter((t) => qTokens.has(t)))
+    const sectionRef = String(p.section_ref ?? 'Section N/A');
+    const docTitle = formatReadableDocTitle(String(p.doc_title ?? 'Qdrant Policy Document'));
+    const keyTerms = Array.isArray(p.key_terms) ? p.key_terms.map(String) : [];
+
+    const bodyTokens = new Set(
+      tokenizeLexical(`${sectionRef} ${text} ${keyTerms.join(' ')}`)
     );
-    const score = Number((pt.score ?? 0).toFixed(4));
+    const matchedKeywords = Array.from(
+      new Set(Array.from(bodyTokens).filter((t) => qTokenSet.has(t)))
+    );
+
+    const bodyCoverage =
+      qTokens.length > 0 ? matchedKeywords.length / qTokens.length : 0;
+
+    let exactBonus = 0;
+    for (const sec of secMatches) {
+      if (sectionRef.toLowerCase().includes(sec)) exactBonus += 0.35;
+    }
+    const lowerBody = `${sectionRef} ${text}`.toLowerCase();
+    for (const icd of icdMatches) {
+      if (lowerBody.includes(icd)) exactBonus += 0.15;
+    }
+    for (const kt of keyTerms) {
+      if (kt.length >= 4 && qLower.includes(kt.toLowerCase())) {
+        exactBonus += 0.06;
+      }
+    }
+
+    const baseScore = Math.max(0, Math.min(1, Number(pt.score ?? 0)));
+    const boilerplate = isLowValueBoilerplateChunk(text);
+    let rerankScore =
+      0.52 * baseScore + 0.42 * bodyCoverage + Math.min(0.4, exactBonus);
+    if (boilerplate) rerankScore *= 0.05;
+    else if (qTokens.length >= 2 && matchedKeywords.length === 0) rerankScore *= 0.45;
 
     return {
+      boilerplate,
       chunk: {
-        chunkId: String(p.chunk_id ?? `QD-${idx + 1}`),
+        chunkId: String(p.chunk_id ?? 'QD-CHUNK'),
         docId: p.doc_id ? String(p.doc_id) : undefined,
         ownerId: p.owner_id ? String(p.owner_id) : PUBLIC_CORPUS_ORG,
         orgId: p.org_id ? String(p.org_id) : PUBLIC_CORPUS_ORG,
-        docTitle: String(p.doc_title ?? 'Qdrant Policy Document'),
+        docTitle,
         docType: String(p.doc_type ?? 'HEALTH_POLICY') as PolicyChunk['docType'],
         clauseCategory: String(
           p.clause_category ?? 'Outpatient/Inpatient Limits'
         ) as PolicyChunk['clauseCategory'],
-        sectionRef: String(p.section_ref ?? 'Section N/A'),
+        sectionRef,
         page: Number(p.page ?? 1),
         planTier: String(p.plan_tier ?? 'ALL TIERS'),
         text,
-        keyTerms: Array.isArray(p.key_terms) ? p.key_terms.map(String) : [],
+        keyTerms,
       },
-      rank: idx + 1,
-      denseScore: score,
-      sparseScore: score,
-      rrfScore: score,
-      rerankScore: score,
+      baseScore: Number(baseScore.toFixed(4)),
+      rerankScore: Number(Math.min(0.99, rerankScore).toFixed(4)),
       matchedKeywords,
     };
   });
+
+  const nonBoilerplate = mapped.filter((m) => !m.boilerplate);
+  const pool = nonBoilerplate.length > 0 ? nonBoilerplate : mapped;
+  pool.sort((a, b) => b.rerankScore - a.rerankScore);
+
+  const chunks: RetrievedChunk[] = pool.slice(0, limit).map((item, idx) => ({
+    chunk: item.chunk,
+    rank: idx + 1,
+    denseScore: item.baseScore,
+    sparseScore: item.baseScore,
+    rrfScore: item.baseScore,
+    rerankScore: item.rerankScore,
+    matchedKeywords: item.matchedKeywords,
+  }));
 
   return { chunks, embeddingSource };
 }

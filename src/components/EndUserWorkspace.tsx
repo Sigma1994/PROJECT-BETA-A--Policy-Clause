@@ -69,10 +69,8 @@ export const EndUserWorkspace: React.FC<EndUserWorkspaceProps> = ({
   return (
     <div className="flex-1 grid grid-cols-1 xl:grid-cols-12 min-h-0">
       {/* Center Editorial Canvas */}
-      <div className="xl:col-span-7 min-w-0 p-5 sm:p-6 space-y-5">
-        {pipelineSlot}
-
-        <section className="bg-white border border-[#E2E8F0] rounded-lg p-6">
+      <div className="xl:col-span-7 min-w-0 p-5 sm:p-7 space-y-5">
+        <section className="bg-white border border-[#E2E8F0] rounded-lg p-6 sm:p-7">
           {loading && (
             <div className="space-y-4 animate-pulse" aria-busy="true">
               <div className="flex items-center justify-between border-b border-slate-100 pb-4">
@@ -109,30 +107,29 @@ export const EndUserWorkspace: React.FC<EndUserWorkspaceProps> = ({
           )}
 
           {!loading && !error && !result && (
-            <div className="py-10 text-center">
+            <div className="py-12 text-center">
               <FileSearch className="w-8 h-8 text-slate-400 mx-auto mb-3" />
               <h2 className="text-base font-semibold text-[#0F172A]">
                 Ask a coverage, waiting period, or claims question
               </h2>
               <p className="mt-1.5 text-sm text-slate-600 max-w-md mx-auto leading-relaxed">
-                Get an immediate, plain-English coverage ruling backed by exact policy
-                sections and page numbers.
+                Get a plain-English coverage ruling backed by exact policy sections and page numbers.
               </p>
             </div>
           )}
 
           {!loading && !error && result && (
-            <div className="max-w-[72ch]">
+            <div className="max-w-[70ch]">
               {/* Clean Unboxed Metadata Header */}
               <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
                 <div className="flex items-center gap-2 text-xs text-slate-500">
                   <BookCheck className="w-4 h-4 text-[#4F46E5]" />
                   <span className="font-semibold text-[#0F172A]">
-                    Coverage Ruling Memo
+                    Coverage Ruling
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="tabular-nums">
-                    {chunks.length} policy sections verified
+                    {chunks.length} clauses verified
                   </span>
                 </div>
 
@@ -140,15 +137,15 @@ export const EndUserWorkspace: React.FC<EndUserWorkspaceProps> = ({
               </div>
 
               {(result.coverageSufficiency !== 'FULL' || result.unsupportedWarning) && (
-                <div className="mt-4 rounded-lg border border-amber-300 bg-[#FEF3C7] px-4 py-3">
+                <div className="mt-4 rounded-md border border-amber-200 bg-[#FEF3C7]/70 px-3.5 py-2.5">
                   <div className="flex items-start gap-2.5">
                     <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
                     <div className="text-xs leading-relaxed text-amber-950">
                       <span className="font-semibold text-amber-900">
-                        Adjudication Alert:{' '}
+                        Adjudication Note:{' '}
                       </span>
                       {result.unsupportedWarning ||
-                        'This request involves an exclusion, condition, or gap not fully covered by standard wording. Review the cited policy clauses before approving.'}
+                        'This request involves an exclusion, condition, or gap not fully covered by standard wording. Review the cited policy clause on the right before approving.'}
                     </div>
                   </div>
                 </div>
@@ -158,9 +155,16 @@ export const EndUserWorkspace: React.FC<EndUserWorkspaceProps> = ({
                 {result.query}
               </h2>
 
-              <div className="mt-4 space-y-3.5 text-[15px] leading-[1.68] text-slate-800">
+              <div className="mt-4 space-y-3.5 text-[15px] leading-[1.7] text-slate-700">
                 {result.segments.map((seg, idx) => (
-                  <p key={idx}>
+                  <p
+                    key={idx}
+                    className={
+                      idx === 0
+                        ? 'text-[15.5px] font-medium text-[#0F172A]'
+                        : 'text-[14.5px] text-slate-700'
+                    }
+                  >
                     <span>{seg.text}</span>
                     {seg.citationNumbers.length > 0 && (
                       <span className="inline-flex items-center gap-1 ml-1.5 align-baseline">
@@ -179,57 +183,23 @@ export const EndUserWorkspace: React.FC<EndUserWorkspaceProps> = ({
                   </p>
                 ))}
               </div>
-
-              {chunks.length > 0 && (
-                <div className="mt-6 pt-4 border-t border-slate-100">
-                  <div className="text-xs font-medium text-slate-500 mb-2">
-                    Cited Sections (hover inline badge or click to open in viewer)
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {chunks.map((rc, idx) => {
-                      const num = idx + 1;
-                      const isActive = activeCitation === num;
-                      return (
-                        <button
-                          key={rc.chunk.chunkId}
-                          type="button"
-                          onMouseEnter={() => onCitationHover(num)}
-                          onMouseLeave={() => onCitationHover(null)}
-                          onClick={() => onCitationClick(num)}
-                          className={`text-left px-2.5 py-1.5 rounded-md border text-xs transition-colors cursor-pointer ${
-                            isActive
-                              ? 'border-[#4F46E5] bg-indigo-50/70 text-[#0F172A]'
-                              : 'border-slate-200 bg-slate-50/70 text-slate-700 hover:border-indigo-200'
-                          }`}
-                        >
-                          <span className="font-mono font-semibold text-[#4F46E5] tabular-nums mr-1.5">
-                            [{num}]
-                          </span>
-                          <span className="font-medium">{rc.chunk.sectionRef}</span>
-                          <span className="text-slate-400 mx-1">·</span>
-                          <span className="text-slate-600 tabular-nums">
-                            Page {rc.chunk.page}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
             </div>
           )}
         </section>
 
-        {/* Hebbia-Style Structured Comparison Matrix */}
-        <ComparisonMatrix
-          pinnedChunks={pinnedChunks}
-          audience="END_USER"
-          onRemoveChunk={(chunkId) => {
-            const match = pinnedChunks.find((p) => p.chunk.chunkId === chunkId);
-            if (match) onTogglePin(match);
-          }}
-          onClearAll={onClearPinned}
-        />
+        {pipelineSlot}
+
+        {pinnedChunks.length > 0 && (
+          <ComparisonMatrix
+            pinnedChunks={pinnedChunks}
+            audience="END_USER"
+            onRemoveChunk={(chunkId) => {
+              const match = pinnedChunks.find((p) => p.chunk.chunkId === chunkId);
+              if (match) onTogglePin(match);
+            }}
+            onClearAll={onClearPinned}
+          />
+        )}
       </div>
 
       {/* Right Document Pane: Native Policy Document Viewer */}

@@ -45,6 +45,40 @@ export function tokenizeLexical(input: string): string[] {
   return tokens;
 }
 
+export function formatReadableDocTitle(title: string): string {
+  const cleaned = title.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned || title;
+}
+
+export function isLowValueBoilerplateChunk(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+
+  // Dot-leader Table of Contents lines (e.g. "CONTENTS FOREWORD........iii")
+  if (/\.{4,}|…{2,}/.test(trimmed)) return true;
+
+  const lower = trimmed.toLowerCase();
+  const hasTocHeader =
+    /\b(table of contents|contents|foreword|acknowledg(?:e)?ments?|list of (?:tables|figures|abbreviations|acronyms))\b/i.test(
+      lower
+    );
+
+  // Count normal alphabetic words (>= 3 letters) excluding roman numerals
+  const words = (trimmed.match(/\b[a-z]{3,}\b/gi) ?? []).filter(
+    (w) => !/^(?:iii|iv|vi|vii|viii|ix|xi|xii|xiii|xiv|xv)$/i.test(w)
+  );
+  const sentenceCount = (trimmed.match(/[.!?](?:\s|$)/g) ?? []).length;
+
+  if (hasTocHeader && (sentenceCount === 0 || words.length < 35)) {
+    return true;
+  }
+
+  // Mostly uppercase headings/roman numerals or too few real words
+  if (words.length < 6) return true;
+
+  return false;
+}
+
 // =========================================================================
 // Dense Concept Vector Model (Simulates all-MiniLM-L6-v2 Semantic Space)
 // =========================================================================
@@ -137,10 +171,12 @@ function cosineSparseMaps(a: Map<string, number>, b: Map<string, number>): numbe
 interface IndexedChunk {
   chunk: PolicyChunk;
   tokens: string[];
+  bodyTokens: Set<string>;
   termFreq: Map<string, number>;
   docLen: number;
   conceptVec: number[];
   trigrams: Map<string, number>;
+  isBoilerplate: boolean;
 }
 
 const K1 = 1.5;
@@ -167,19 +203,31 @@ let AVG_DOC_LEN = 1;
 const DOC_FREQ = new Map<string, number>();
 
 function buildIndexedEntry(chunk: PolicyChunk): IndexedChunk {
-  const compositeText = `${chunk.sectionRef} ${chunk.docTitle} ${chunk.planTier} ${chunk.clauseCategory} ${chunk.text} ${chunk.keyTerms.join(' ')}`;
-  const tokens = tokenizeLexical(compositeText);
+  const bodyComposite = `${chunk.sectionRef} ${chunk.planTier} ${chunk.clauseCategory} ${chunk.text} ${chunk.keyTerms.join(' ')}`;
+  const bodyTokenList = tokenizeLexical(bodyComposite);
+  const titleTokens = tokenizeLexical(formatReadableDocTitle(chunk.docTitle));
+  // Keep body words dominant while allowing light title matching once per token
+  const tokens = [...bodyTokenList, ...Array.from(new Set(titleTokens))];
+  const bodyTokens = new Set(tokenizeLexical(`${chunk.sectionRef} ${chunk.text} ${chunk.keyTerms.join(' ')}`));
   const termFreq = new Map<string, number>();
-  for (const t of tokens) {
+  for (const t of bodyTokenList) {
     termFreq.set(t, (termFreq.get(t) ?? 0) + 1);
   }
+  for (const t of new Set(titleTokens)) {
+    if (!termFreq.has(t)) {
+      termFreq.set(t, 0.35);
+    }
+  }
+  const isBoilerplate = isLowValueBoilerplateChunk(chunk.text);
   return {
     chunk,
     tokens,
+    bodyTokens,
     termFreq,
-    docLen: tokens.length,
-    conceptVec: computeConceptVector(compositeText),
-    trigrams: computeCharTrigrams(`${chunk.docTitle} ${chunk.clauseCategory} ${chunk.text}`),
+    docLen: Math.max(12, tokens.length),
+    conceptVec: computeConceptVector(bodyComposite),
+    trigrams: computeCharTrigrams(`${chunk.clauseCategory} ${chunk.text}`),
+    isBoilerplate,
   };
 }
 
@@ -352,21 +400,35 @@ function computeRerankScore(
   }
   exactBonus += Math.min(0.22, keyTermHits * 0.07);
 
-  // Cross-term coverage ratio
+  // Cross-term coverage ratio specifically on substantive clause text (ignoring docTitle-only overlap)
   const uniqueQ = new Set(queryTokens);
   let covered = 0;
+  let bodyCovered = 0;
   for (const qt of uniqueQ) {
     if (item.termFreq.has(qt)) covered++;
+    if (item.bodyTokens.has(qt)) bodyCovered++;
   }
   const coverageRatio = uniqueQ.size > 0 ? covered / uniqueQ.size : 0;
+  const bodyCoverageRatio = uniqueQ.size > 0 ? bodyCovered / uniqueQ.size : 0;
 
   // Normalize RRF (max ~ 2/61 = 0.03278) into [0, 1]
   const normRrf = Math.min(1, rrfScore / 0.0328);
 
-  return Math.min(
-    0.99,
-    0.58 * normRrf + 0.16 * denseScore + 0.18 * normSparse + 0.08 * coverageRatio + exactBonus
-  );
+  let rawScore =
+    0.50 * normRrf +
+    0.15 * denseScore +
+    0.15 * normSparse +
+    0.05 * coverageRatio +
+    0.15 * bodyCoverageRatio +
+    exactBonus;
+
+  if (item.isBoilerplate) {
+    rawScore *= 0.05;
+  } else if (uniqueQ.size >= 2 && bodyCovered === 0) {
+    rawScore *= 0.45;
+  }
+
+  return Math.min(0.99, rawScore);
 }
 
 // =========================================================================
@@ -380,7 +442,7 @@ export function retrieveChunks(
   docTypeFilter: DocTypeFilter = 'ALL',
   orgId?: string
 ): RetrievedChunk[] {
-  const candidates = INDEXED_CHUNKS.filter((item) => {
+  const scoped = INDEXED_CHUNKS.filter((item) => {
     const catOk =
       categoryFilter === 'ALL' || item.chunk.clauseCategory === categoryFilter;
     const docOk =
@@ -388,6 +450,10 @@ export function retrieveChunks(
     const orgOk = isChunkVisibleToOrg(item.chunk, orgId);
     return catOk && docOk && orgOk;
   });
+
+  // Prefer substantive policy clauses over front-matter / Table of Contents chunks
+  const substantive = scoped.filter((item) => !item.isBoilerplate);
+  const candidates = substantive.length > 0 ? substantive : scoped;
 
   if (candidates.length === 0) return [];
 

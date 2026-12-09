@@ -65,7 +65,7 @@ export const CitationBadge: React.FC<CitationBadgeProps> = ({
             <span className="tabular-nums">Page {chunkData.chunk.page}</span>
           </span>
           <span className="block mt-1 text-xs font-semibold text-[#0F172A] truncate">
-            {chunkData.chunk.docTitle}
+            {chunkData.chunk.docTitle.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim()}
           </span>
           <span className="block mt-1.5 text-[11px] text-slate-700 leading-relaxed line-clamp-4">
             {chunkData.chunk.text}
