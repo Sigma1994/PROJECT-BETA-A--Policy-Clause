@@ -1,14 +1,17 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
   Compass,
   Cpu,
   Database,
+  Download,
   Edit3,
   FileCheck2,
+  FileText,
   FileUp,
   GitBranch,
+  Globe,
   HardDrive,
   Layers,
   Lock,
@@ -19,14 +22,26 @@ import {
   Server,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Table2,
   Users,
+  X,
 } from 'lucide-react';
 import type {
   EvalRunResponse,
   QdrantStatusResponse,
   RetrievalMode,
 } from '../types/rag';
+import {
+  downloadExecutiveSummaryPdf,
+  getExecutiveSummaryWordCount,
+  LIVE_RENDER_URL,
+  SUMMARY_ACCESS_SETUP,
+  SUMMARY_AI_SOLUTIONS,
+  SUMMARY_HEADER,
+  SUMMARY_OVERVIEW,
+  SUMMARY_TECH_STACK,
+} from '../utils/generateAboutSummaryPdf';
 
 export interface AboutCustomContent {
   headline: string;
@@ -204,6 +219,26 @@ export const AboutWorkspace: React.FC<AboutWorkspaceProps> = ({
 }) => {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<AboutCustomContent>(aboutContent);
+  const [summaryModalOpen, setSummaryModalOpen] = useState(false);
+  const [downloadNote, setDownloadNote] = useState<string | null>(null);
+
+  const summaryWordCount = getExecutiveSummaryWordCount();
+
+  useEffect(() => {
+    if (!summaryModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSummaryModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [summaryModalOpen]);
+
+  const handleDownloadPdf = () => {
+    const { fileName, pageCount, wordCount } = downloadExecutiveSummaryPdf();
+    setDownloadNote(
+      `Downloaded ${fileName} (${pageCount} page, ${wordCount} words).`
+    );
+  };
 
   const handleStartEdit = () => {
     setDraft(aboutContent);
@@ -537,6 +572,86 @@ export const AboutWorkspace: React.FC<AboutWorkspaceProps> = ({
             ))}
           </div>
         </section>
+
+        {/* Live Access & Setup Instructions (Including Non-Sign-In Reviewers) */}
+        <section className="bg-white border border-[#E2E8F0] rounded-lg p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <Globe className="w-4 h-4 text-[#4F46E5] shrink-0" />
+              <div>
+                <h3 className="text-sm font-semibold text-[#0F172A]">
+                  Live Access, Reviewer Guide &amp; Setup Instructions
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Live URL:{' '}
+                  <a
+                    href={LIVE_RENDER_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-mono text-[#4F46E5] hover:underline"
+                  >
+                    {LIVE_RENDER_URL}
+                  </a>
+                </p>
+              </div>
+            </div>
+            <span className="text-[11px] font-medium text-[#059669]">
+              No Sign-In Needed to Explore
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            <div className="border border-indigo-200 bg-indigo-50/40 rounded-lg p-4 space-y-2">
+              <h4 className="text-xs font-semibold text-[#0F172A]">
+                1. Non-Sign-In Access (Interviewers &amp; Reviewers)
+              </h4>
+              <ul className="space-y-1.5 text-xs text-slate-700 leading-relaxed">
+                <li>
+                  • Open <span className="font-mono">{LIVE_RENDER_URL}</span> directly—no
+                  account or password prompt blocks the workbench.
+                </li>
+                <li>
+                  • Test <strong>Claims Desk</strong> with sample questions, inspect{' '}
+                  <span className="font-mono">[1]</span>/<span className="font-mono">[2]</span>{' '}
+                  highlighted citations, and see exclusion gap banners.
+                </li>
+                <li>
+                  • Switch to <strong>Engineering Lab</strong> to run the 30-query{' '}
+                  <strong>Recall@K Benchmark</strong>, open <strong>Comparison Matrix</strong>,
+                  and inspect all built-in + shared uploaded policies in{' '}
+                  <strong>Documents &amp; Qdrant</strong>.
+                </li>
+              </ul>
+            </div>
+
+            <div className="border border-slate-200 bg-[#F8FAFC]/70 rounded-lg p-4 space-y-2">
+              <h4 className="text-xs font-semibold text-[#0F172A]">
+                2. Google Sign-In &amp; Deployment Setup
+              </h4>
+              <ul className="space-y-1.5 text-xs text-slate-700 leading-relaxed">
+                <li>
+                  • <strong>Contributor Upload:</strong> Click <strong>Sign in with Google</strong>{' '}
+                  in the header or Documents tab to upload PDF/CSV/MD/JSON policies into the
+                  shared RAG index, trigger Qdrant sync, save account history, or delete your own files.
+                </li>
+                <li>
+                  • <strong>Render / Self-Host Build:</strong> Node 22 with{' '}
+                  <span className="font-mono">npm install --legacy-peer-deps &amp;&amp; npm run build</span>.
+                </li>
+                <li>
+                  • <strong>Config &amp; Sync:</strong> Set{' '}
+                  <span className="font-mono">GEMINI_API_KEY</span>,{' '}
+                  <span className="font-mono">QDRANT_URL</span>,{' '}
+                  <span className="font-mono">QDRANT_API_KEY</span>,{' '}
+                  <span className="font-mono">QDRANT_COLLECTION</span> (optional{' '}
+                  <span className="font-mono">REDIS_URL</span>), allowlist{' '}
+                  <span className="font-mono">policy-clause.onrender.com</span> in Firebase
+                  Authorized Domains, and click <strong>Sync Corpus to Qdrant</strong> once.
+                </li>
+              </ul>
+            </div>
+          </div>
+        </section>
       </div>
 
       {/* Right Column: Databases, Account Isolation & Live System Status */}
@@ -772,6 +887,242 @@ export const AboutWorkspace: React.FC<AboutWorkspaceProps> = ({
           </dl>
         </section>
       </aside>
+
+      {/* End of About Section: Interactive 1-Page Executive Summary CTA */}
+      <div className="xl:col-span-12 border-t border-[#E2E8F0] bg-white px-5 sm:px-6 py-5">
+        <section className="rounded-lg border border-indigo-200 bg-gradient-to-r from-[#0F172A] via-slate-900 to-indigo-950 text-white p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xs">
+          <div className="flex items-start gap-3.5 max-w-[68ch]">
+            <div className="w-10 h-10 rounded-lg bg-[#4F46E5] text-white flex items-center justify-center shrink-0 mt-0.5">
+              <FileText className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-indigo-200">
+                <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                <span>
+                  1 Page · {summaryWordCount} Words · Tech Stack, Access Guide &amp; AI Brief
+                </span>
+              </div>
+              <h3 className="text-base font-semibold text-white">
+                Executive 1-Page Summary, Tech Stack &amp; Access Guide
+              </h3>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Open a colorful 1-page executive sheet covering the complete technology
+                stack, non-sign-in &amp; contributor access instructions (
+                <span className="font-mono text-indigo-200">{LIVE_RENDER_URL}</span>), setup
+                steps, and all 5 implemented AI solutions with one-click PDF download.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setDownloadNote(null);
+                setSummaryModalOpen(true);
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-md bg-[#4F46E5] text-white hover:bg-indigo-500 transition-colors whitespace-nowrap cursor-pointer shadow-xs"
+            >
+              <FileText className="w-4 h-4" />
+              <span>View 1-Page Summary &amp; Download PDF</span>
+            </button>
+          </div>
+        </section>
+      </div>
+
+      {/* Colorful 1-Page Executive Summary Popup Modal */}
+      {summaryModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-[2px] flex items-center justify-center p-4 sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="executive-summary-modal-title"
+          onClick={() => setSummaryModalOpen(false)}
+        >
+          <div
+            className="bg-[#F8FAFC] border border-slate-200 rounded-xl shadow-2xl max-w-4xl w-full max-h-[92vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal Top Action Bar */}
+            <div className="bg-white border-b border-slate-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-7 h-7 rounded-md bg-indigo-50 border border-indigo-200 text-[#4F46E5] flex items-center justify-center">
+                  <FileText className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2
+                    id="executive-summary-modal-title"
+                    className="text-sm font-semibold text-[#0F172A]"
+                  >
+                    1-Page Executive Summary Preview
+                  </h2>
+                  <p className="text-[11px] text-slate-500 tabular-nums">
+                    {summaryWordCount} words · Formatted for 1 A4 PDF page
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadPdf}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-[#4F46E5] text-white hover:bg-indigo-700 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download 1-Page PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSummaryModalOpen(false)}
+                  aria-label="Close summary popup"
+                  className="p-2 rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {downloadNote && (
+              <div className="bg-emerald-50 border-b border-emerald-200 px-5 py-2 text-xs text-emerald-800 flex items-center gap-2 shrink-0">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span>{downloadNote}</span>
+              </div>
+            )}
+
+            {/* Scrollable 1-Page Sheet Preview */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+              <article className="bg-white border border-slate-200 rounded-lg overflow-hidden shadow-sm">
+                {/* Dark Navy + Indigo + Emerald Hero Banner */}
+                <div className="relative bg-[#0F172A] text-white px-6 py-5 border-b-[3px] border-emerald-500">
+                  <div
+                    className="absolute inset-y-0 left-0 w-1.5 bg-[#4F46E5]"
+                    aria-hidden="true"
+                  />
+                  <h3 className="text-lg font-bold tracking-tight">
+                    {SUMMARY_HEADER.title}
+                  </h3>
+                  <p className="mt-1 text-xs text-indigo-200">
+                    {SUMMARY_HEADER.subtitle}
+                  </p>
+                  <p className="mt-2 text-[11px] text-slate-400">
+                    {SUMMARY_HEADER.meta}
+                  </p>
+                </div>
+
+                <div className="p-5 sm:p-6 space-y-4 bg-[#F8FAFC]/60">
+                  {/* Application Summary Callout */}
+                  <div className="relative rounded-lg border border-indigo-200 bg-indigo-50/90 p-4 pl-5 overflow-hidden">
+                    <div
+                      className="absolute inset-y-0 left-0 w-1 bg-[#4F46E5]"
+                      aria-hidden="true"
+                    />
+                    <div className="text-[11px] font-bold tracking-wide text-indigo-800">
+                      APPLICATION SUMMARY
+                    </div>
+                    <p className="mt-1.5 text-xs leading-relaxed text-slate-800">
+                      {SUMMARY_OVERVIEW}
+                    </p>
+                  </div>
+
+                  {/* Two-Column Technology Stack & Access / Setup Cards */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                    <div className="relative rounded-lg border border-emerald-200 bg-emerald-50/80 p-4 pt-5 overflow-hidden">
+                      <div
+                        className="absolute inset-x-0 top-0 h-1 bg-emerald-600"
+                        aria-hidden="true"
+                      />
+                      <h4 className="text-xs font-bold tracking-wide text-emerald-900">
+                        TECHNOLOGY STACK IMPLEMENTED
+                      </h4>
+                      <ul className="mt-2 space-y-1.5 text-[11px] text-slate-700 leading-relaxed">
+                        {SUMMARY_TECH_STACK.map((row) => (
+                          <li key={row.label}>
+                            <strong className="text-[#0F172A]">{row.label}: </strong>
+                            {row.detail}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="relative rounded-lg border border-indigo-200 bg-indigo-50/70 p-4 pt-5 overflow-hidden">
+                      <div
+                        className="absolute inset-x-0 top-0 h-1 bg-[#4F46E5]"
+                        aria-hidden="true"
+                      />
+                      <h4 className="text-xs font-bold tracking-wide text-indigo-900">
+                        ACCESS &amp; SETUP INSTRUCTIONS
+                      </h4>
+                      <ul className="mt-2 space-y-1.5 text-[11px] text-slate-700 leading-relaxed">
+                        {SUMMARY_ACCESS_SETUP.map((row) => (
+                          <li key={row.label}>
+                            <strong className="text-[#0F172A]">{row.label}: </strong>
+                            {row.detail}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+
+                  {/* 5 Color-Coded AI Solutions */}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="w-1.5 h-4 rounded-xs bg-[#4F46E5]"
+                        aria-hidden="true"
+                      />
+                      <h4 className="text-xs font-bold tracking-wide text-[#0F172A]">
+                        IMPLEMENTED AI SOLUTIONS — WHAT THEY DO &amp; WHY CHOSEN
+                      </h4>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      {SUMMARY_AI_SOLUTIONS.map((sol) => (
+                        <div
+                          key={sol.title}
+                          className={`relative rounded-lg border bg-white overflow-hidden ${sol.borderClass}`}
+                        >
+                          <div
+                            className={`absolute inset-y-0 left-0 w-1 ${sol.accentClass}`}
+                            aria-hidden="true"
+                          />
+                          <div
+                            className={`px-4 py-2 border-b ${sol.borderClass} ${sol.badgeClass}`}
+                          >
+                            <h5 className={`text-xs font-bold ${sol.titleClass}`}>
+                              {sol.title}
+                            </h5>
+                          </div>
+                          <div className="px-4 py-2.5 pl-4 space-y-1 text-xs text-slate-700 leading-relaxed">
+                            <p>
+                              <strong className="text-[#0F172A]">What it did: </strong>
+                              {sol.whatItDid}
+                            </p>
+                            <p>
+                              <strong className="text-[#0F172A]">Why chosen: </strong>
+                              {sol.whyChosen}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Footer line */}
+                  <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                    <span className="font-semibold text-[#4F46E5]">
+                      Live URL: {LIVE_RENDER_URL}
+                    </span>
+                    <span>
+                      One-Page Architecture &amp; AI Summary · Ready for Reviewer &amp;
+                      Engineering Evaluation
+                    </span>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
