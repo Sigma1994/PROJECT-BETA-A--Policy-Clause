@@ -20,9 +20,11 @@ interface AuthContextValue {
   authReady: boolean;
   signingIn: boolean;
   authError: string | null;
+  clearAuthError: () => void;
   signInWithGoogle: () => Promise<void>;
   signOutUser: () => Promise<void>;
   getAuthHeaders: (forceRefresh?: boolean) => Promise<Record<string, string>>;
+  getOptionalAuthHeaders: (forceRefresh?: boolean) => Promise<Record<string, string>>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -52,6 +54,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
       }
     });
     return () => unsub();
+  }, []);
+
+  const clearAuthError = useCallback(() => {
+    setAuthError(null);
   }, []);
 
   const signInWithGoogle = useCallback(async () => {
@@ -92,6 +98,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     []
   );
 
+  const getOptionalAuthHeaders = useCallback(
+    async (forceRefresh = false): Promise<Record<string, string>> => {
+      const current = auth.currentUser;
+      if (!current) return {};
+      try {
+        const token = await current.getIdToken(forceRefresh);
+        return { Authorization: `Bearer ${token}` };
+      } catch {
+        return {};
+      }
+    },
+    []
+  );
+
   return (
     <AuthContext.Provider
       value={{
@@ -99,9 +119,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
         authReady,
         signingIn,
         authError,
+        clearAuthError,
         signInWithGoogle,
         signOutUser,
         getAuthHeaders,
+        getOptionalAuthHeaders,
       }}
     >
       {children}

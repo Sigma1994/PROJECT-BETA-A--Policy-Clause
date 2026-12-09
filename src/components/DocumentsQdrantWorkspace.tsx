@@ -7,8 +7,10 @@ import {
   FileText,
   FileUp,
   Loader2,
+  LogIn,
   RefreshCw,
   Search,
+  ShieldCheck,
   Trash2,
   UploadCloud,
   XCircle,
@@ -16,6 +18,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import {
   deleteDocumentFromFirestore,
+  listSharedDocumentsFromFirestore,
   listUserDocumentsFromFirestore,
   saveDocumentRecordToFirestore,
 } from '../lib/firestoreDocuments';
@@ -57,7 +60,8 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
   onCorpusChanged,
   onSearchUploadedDoc,
 }) => {
-  const { user, getAuthHeaders } = useAuth();
+  const { user, signingIn, signInWithGoogle, getAuthHeaders, getOptionalAuthHeaders } =
+    useAuth();
   const syncedStateRef = useRef<Map<string, string>>(new Map());
   const [docsData, setDocsData] = useState<DocumentsListResponse | null>(null);
   const [loadingDocs, setLoadingDocs] = useState(true);
@@ -91,7 +95,7 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
     async (docs: DocumentRecord[]) => {
       if (!user) return;
       for (const d of docs) {
-        if (d.isBuiltIn) continue;
+        if (d.isBuiltIn || d.ownerId !== user.uid) continue;
         const fingerprint = `${d.status}|${d.qdrantSync}|${d.chunkCount}|${d.stagesCompleted.length}`;
         if (syncedStateRef.current.get(d.docId) === fingerprint) continue;
         syncedStateRef.current.set(d.docId, fingerprint);
@@ -104,17 +108,21 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
   );
 
   const fetchDocuments = useCallback(async () => {
-    if (!user) return;
     try {
-      const headers = await getAuthHeaders();
-      const [apiRes, fsDocs] = await Promise.all([
+      const headers = await getOptionalAuthHeaders();
+      const [apiRes, sharedFsDocs, userFsDocs] = await Promise.all([
         fetch('/api/documents', { headers }),
-        listUserDocumentsFromFirestore(user.uid).catch(() => [] as DocumentRecord[]),
+        listSharedDocumentsFromFirestore().catch(() => [] as DocumentRecord[]),
+        user
+          ? listUserDocumentsFromFirestore(user.uid).catch(() => [] as DocumentRecord[])
+          : Promise.resolve([] as DocumentRecord[]),
       ]);
 
       if (apiRes.ok) {
         const data = (await apiRes.json()) as DocumentsListResponse;
-        for (const fd of fsDocs) {
+        const fsById = new Map<string, DocumentRecord>();
+        for (const fd of [...sharedFsDocs, ...userFsDocs]) {
+          fsById.set(fd.docId, fd);
           const fp = `${fd.status}|${fd.qdrantSync}|${fd.chunkCount}|${fd.stagesCompleted.length}`;
           if (!syncedStateRef.current.has(fd.docId)) {
             syncedStateRef.current.set(fd.docId, fp);
@@ -123,25 +131,30 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
         const apiIds = new Set(data.documents.map((d) => d.docId));
         const mergedDocs = [
           ...data.documents,
-          ...fsDocs.filter((fd) => !apiIds.has(fd.docId)),
+          ...Array.from(fsById.values()).filter((fd) => !apiIds.has(fd.docId)),
         ];
         setDocsData({ ...data, documents: mergedDocs });
-        setSelectedDocId((curr) => curr ?? mergedDocs[0]?.docId ?? null);
-        void syncDocsToFirestoreIfChanged(data.documents);
+        setSelectedDocId((curr) =>
+          curr && mergedDocs.some((m) => m.docId === curr)
+            ? curr
+            : mergedDocs[0]?.docId ?? null
+        );
+        if (user) {
+          void syncDocsToFirestoreIfChanged(data.documents);
+        }
       }
     } catch {
       // Ignore transient network errors
     } finally {
       setLoadingDocs(false);
     }
-  }, [user, getAuthHeaders, syncDocsToFirestoreIfChanged]);
+  }, [user, getOptionalAuthHeaders, syncDocsToFirestoreIfChanged]);
 
   const fetchDocumentDetail = useCallback(
     async (docId: string) => {
-      if (!user) return;
       setLoadingDetail(true);
       try {
-        const headers = await getAuthHeaders();
+        const headers = await getOptionalAuthHeaders();
         const res = await fetch(`/api/documents/${encodeURIComponent(docId)}`, {
           headers,
         });
@@ -157,11 +170,12 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
         setLoadingDetail(false);
       }
     },
-    [user, getAuthHeaders]
+    [getOptionalAuthHeaders]
   );
 
   useEffect(() => {
-    fetchDocuments();
+    syncedStateRef.current.clear();
+    void fetchDocuments();
   }, [fetchDocuments]);
 
   useEffect(() => {
@@ -389,6 +403,13 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
   };
 
   const handleSyncQdrant = async () => {
+    if (!user) {
+      setActionMessage({
+        type: 'warn',
+        text: 'Sign in with Google to sync corpus vectors to Qdrant Cloud. Existing public and shared corpus clauses remain searchable automatically.',
+      });
+      return;
+    }
     setSyncingQdrant(true);
     setActionMessage(null);
     try {
@@ -540,164 +561,194 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
               </p>
             </div>
 
-            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-md">
-              <button
-                type="button"
-                onClick={() => setInputMode('FILE')}
-                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
-                  inputMode === 'FILE'
-                    ? 'bg-white text-[#0F172A] shadow-xs'
-                    : 'text-slate-600 hover:text-[#0F172A]'
-                }`}
-              >
-                Upload File
-              </button>
-              <button
-                type="button"
-                onClick={() => setInputMode('PASTE')}
-                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
-                  inputMode === 'PASTE'
-                    ? 'bg-white text-[#0F172A] shadow-xs'
-                    : 'text-slate-600 hover:text-[#0F172A]'
-                }`}
-              >
-                Paste Text
-              </button>
-            </div>
-          </div>
-
-          <form onSubmit={handleUploadSubmit} className="space-y-4">
-            {inputMode === 'FILE' ? (
-              <div
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  const dropped = e.dataTransfer.files?.[0] ?? null;
-                  handleFilePicked(dropped);
-                }}
-                onClick={() => fileInputRef.current?.click()}
-                className="border border-dashed border-slate-300 hover:border-[#4F46E5] rounded-lg p-5 text-center bg-[#F8FAFC]/60 cursor-pointer transition-colors"
-              >
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".pdf,.txt,.md,.csv,.json"
-                  onChange={(e) => handleFilePicked(e.target.files?.[0] ?? null)}
-                  className="hidden"
-                />
-                <FileUp className="w-6 h-6 text-[#4F46E5] mx-auto mb-2" />
-                {selectedFile ? (
-                  <div className="text-xs">
-                    <span className="font-semibold text-[#0F172A]">
-                      {selectedFile.name}
-                    </span>{' '}
-                    <span className="text-slate-500 font-mono tabular-nums">
-                      ({Math.max(1, Math.round(selectedFile.size / 1024))} KB)
-                    </span>
-                  </div>
-                ) : (
-                  <div className="text-xs text-slate-600">
-                    Drop a policy file here or{' '}
-                    <span className="font-semibold text-[#4F46E5]">browse</span> (.pdf,
-                    .txt, .md, .csv, .json)
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div>
-                <label className="block text-xs font-medium text-[#0F172A] mb-1">
-                  Policy Clauses or Wording Text
-                </label>
-                <textarea
-                  rows={5}
-                  value={rawText}
-                  onChange={(e) => setRawText(e.target.value)}
-                  placeholder="Section 8.1 Emergency Air Evacuation: Covered up to KES 2,500,000 per policy year under Executive and Gold tiers..."
-                  className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-[#4F46E5] leading-relaxed"
-                />
+            {user && (
+              <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-md">
+                <button
+                  type="button"
+                  onClick={() => setInputMode('FILE')}
+                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
+                    inputMode === 'FILE'
+                      ? 'bg-white text-[#0F172A] shadow-xs'
+                      : 'text-slate-600 hover:text-[#0F172A]'
+                  }`}
+                >
+                  Upload File
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInputMode('PASTE')}
+                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
+                    inputMode === 'PASTE'
+                      ? 'bg-white text-[#0F172A] shadow-xs'
+                      : 'text-slate-600 hover:text-[#0F172A]'
+                  }`}
+                >
+                  Paste Text
+                </button>
               </div>
             )}
+          </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-[#0F172A] mb-1">
-                  Document Title
-                </label>
-                <input
-                  type="text"
-                  value={docTitle}
-                  onChange={(e) => setDocTitle(e.target.value)}
-                  placeholder="e.g. Travel Evacuation Addendum 2026"
-                  className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-[#4F46E5]"
-                />
+          {!user ? (
+            <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <ShieldCheck className="w-5 h-5 text-[#4F46E5] shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <div className="text-xs font-semibold text-[#0F172A]">
+                    Sign in with Google to add documents to the shared RAG corpus
+                  </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    You can search and inspect all built-in handbooks and shared uploaded
+                    documents right now. Sign in with Google to upload PDFs, CSVs, or
+                    policy text into the shared RAG pipeline—your account is recorded as
+                    the uploader so only you can delete files you add.
+                  </p>
+                </div>
               </div>
-
-              <div>
-                <label className="block text-xs font-medium text-[#0F172A] mb-1">
-                  Applicable Plan Tiers
-                </label>
-                <input
-                  type="text"
-                  value={planTier}
-                  onChange={(e) => setPlanTier(e.target.value)}
-                  className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-[#4F46E5]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-[#0F172A] mb-1">
-                  Policy Handbook Category
-                </label>
-                <select
-                  value={docType}
-                  onChange={(e) =>
-                    setDocType(e.target.value as Exclude<DocTypeFilter, 'ALL'>)
-                  }
-                  className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-[#4F46E5]"
-                >
-                  <option value="HEALTH_POLICY">Health &amp; Medical Cover</option>
-                  <option value="MOTOR_POLICY">Motor &amp; PSV</option>
-                  <option value="GROUP_LIFE">Group Life &amp; Credit</option>
-                  <option value="CLAIMS_SOP">Claims &amp; Pre-Auth SOP</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-[#0F172A] mb-1">
-                  Default Clause Topic
-                </label>
-                <select
-                  value={defaultCategory}
-                  onChange={(e) =>
-                    setDefaultCategory(
-                      e.target.value as Exclude<ClauseCategory, 'ALL'>
-                    )
-                  }
-                  className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-[#4F46E5]"
-                >
-                  <option value="Outpatient/Inpatient Limits">
-                    Outpatient / Inpatient Limits
-                  </option>
-                  <option value="Waiting Periods">Waiting Periods</option>
-                  <option value="Exclusions">Exclusions</option>
-                  <option value="Subrogation">Subrogation</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="flex justify-end">
               <button
-                type="submit"
-                disabled={uploading}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md bg-[#4F46E5] text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+                type="button"
+                onClick={() => void signInWithGoogle()}
+                disabled={signingIn}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md bg-[#4F46E5] text-white hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <FileUp className="w-3.5 h-3.5" />
-                <span>
-                  {uploading ? 'Uploading...' : 'Upload & Process Document'}
-                </span>
+                <LogIn className="w-3.5 h-3.5" />
+                <span>{signingIn ? 'Signing in...' : 'Sign in with Google'}</span>
               </button>
             </div>
-          </form>
+          ) : (
+            <form onSubmit={handleUploadSubmit} className="space-y-4">
+              {inputMode === 'FILE' ? (
+                <div
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const dropped = e.dataTransfer.files?.[0] ?? null;
+                    handleFilePicked(dropped);
+                  }}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="border border-dashed border-slate-300 hover:border-[#4F46E5] rounded-lg p-5 text-center bg-[#F8FAFC]/60 cursor-pointer transition-colors"
+                >
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".pdf,.txt,.md,.csv,.json"
+                    onChange={(e) => handleFilePicked(e.target.files?.[0] ?? null)}
+                    className="hidden"
+                  />
+                  <FileUp className="w-6 h-6 text-[#4F46E5] mx-auto mb-2" />
+                  {selectedFile ? (
+                    <div className="text-xs">
+                      <span className="font-semibold text-[#0F172A]">
+                        {selectedFile.name}
+                      </span>{' '}
+                      <span className="text-slate-500 font-mono tabular-nums">
+                        ({Math.max(1, Math.round(selectedFile.size / 1024))} KB)
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="text-xs text-slate-600">
+                      Drop a policy file here or{' '}
+                      <span className="font-semibold text-[#4F46E5]">browse</span> (.pdf,
+                      .txt, .md, .csv, .json)
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-medium text-[#0F172A] mb-1">
+                    Policy Clauses or Wording Text
+                  </label>
+                  <textarea
+                    rows={5}
+                    value={rawText}
+                    onChange={(e) => setRawText(e.target.value)}
+                    placeholder="Section 8.1 Emergency Air Evacuation: Covered up to KES 2,500,000 per policy year under Executive and Gold tiers..."
+                    className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-[#4F46E5] leading-relaxed"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#0F172A] mb-1">
+                    Document Title
+                  </label>
+                  <input
+                    type="text"
+                    value={docTitle}
+                    onChange={(e) => setDocTitle(e.target.value)}
+                    placeholder="e.g. Travel Evacuation Addendum 2026"
+                    className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-[#4F46E5]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#0F172A] mb-1">
+                    Applicable Plan Tiers
+                  </label>
+                  <input
+                    type="text"
+                    value={planTier}
+                    onChange={(e) => setPlanTier(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-[#4F46E5]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#0F172A] mb-1">
+                    Policy Handbook Category
+                  </label>
+                  <select
+                    value={docType}
+                    onChange={(e) =>
+                      setDocType(e.target.value as Exclude<DocTypeFilter, 'ALL'>)
+                    }
+                    className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-[#4F46E5]"
+                  >
+                    <option value="HEALTH_POLICY">Health &amp; Medical Cover</option>
+                    <option value="MOTOR_POLICY">Motor &amp; PSV</option>
+                    <option value="GROUP_LIFE">Group Life &amp; Credit</option>
+                    <option value="CLAIMS_SOP">Claims &amp; Pre-Auth SOP</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#0F172A] mb-1">
+                    Default Clause Topic
+                  </label>
+                  <select
+                    value={defaultCategory}
+                    onChange={(e) =>
+                      setDefaultCategory(
+                        e.target.value as Exclude<ClauseCategory, 'ALL'>
+                      )
+                    }
+                    className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-[#4F46E5]"
+                  >
+                    <option value="Outpatient/Inpatient Limits">
+                      Outpatient / Inpatient Limits
+                    </option>
+                    <option value="Waiting Periods">Waiting Periods</option>
+                    <option value="Exclusions">Exclusions</option>
+                    <option value="Subrogation">Subrogation</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={uploading}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md bg-[#4F46E5] text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+                >
+                  <FileUp className="w-3.5 h-3.5" />
+                  <span>
+                    {uploading ? 'Uploading...' : 'Upload & Process Document'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          )}
         </section>
 
         {/* Document Processing & Vector Index Table */}
@@ -748,6 +799,24 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
                 <tbody className="divide-y divide-slate-100">
                   {docs.map((doc) => {
                     const isSelected = selectedDocId === doc.docId;
+                    const isOwner = Boolean(user && doc.ownerId === user.uid);
+                    const isAdminUser = Boolean(
+                      user?.email?.toLowerCase() === 'davey.king254@gmail.com'
+                    );
+                    const canDelete = Boolean(
+                      user &&
+                        !doc.isBuiltIn &&
+                        doc.ownerId !== 'PUBLIC_CORPUS' &&
+                        (isOwner || isAdminUser)
+                    );
+                    const deleteReason = doc.isBuiltIn
+                      ? 'Built-in corpus documents are read-only'
+                      : !user
+                        ? 'Sign in as the uploader to delete'
+                        : !canDelete
+                          ? 'Only the original uploader or an admin can delete this shared document'
+                          : undefined;
+
                     return (
                       <tr
                         key={doc.docId}
@@ -762,7 +831,11 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
                           </div>
                           <div className="text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
                             {doc.fileType} · {doc.pageCount}p ·{' '}
-                            {doc.isBuiltIn ? 'Built-in' : 'Uploaded'}
+                            {doc.isBuiltIn
+                              ? 'Built-in'
+                              : isOwner
+                                ? 'Your Shared Upload'
+                                : 'Shared Corpus'}
                           </div>
                         </td>
 
@@ -800,8 +873,8 @@ export const DocumentsQdrantWorkspace: React.FC<DocumentsQdrantWorkspaceProps> =
                             </button>
                             <button
                               type="button"
-                              disabled={deletingId === doc.docId || doc.isBuiltIn}
-                              title={doc.isBuiltIn ? 'Built-in corpus documents are read-only' : undefined}
+                              disabled={deletingId === doc.docId || !canDelete}
+                              title={deleteReason}
                               onClick={() => handleDeleteDocument(doc)}
                               aria-label={`Delete ${doc.docTitle}`}
                               className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-[#DC2626] disabled:opacity-40 cursor-pointer"

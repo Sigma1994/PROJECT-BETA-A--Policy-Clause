@@ -133,18 +133,20 @@ service cloud.firestore {
     }
 
     match /documents/{docId} {
-      allow get: if isSignedIn()
-        && isValidId(docId)
-        && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(docId)
+        && (
+          existing().orgId == 'PUBLIC_CORPUS' ||
+          (isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin()))
+        );
 
-      allow list: if isSignedIn()
-        && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if existing().orgId == 'PUBLIC_CORPUS'
+        || (isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin()));
 
       allow create: if isVerifiedUser()
         && isValidId(docId)
         && isValidDocumentRecord(incoming(), docId)
         && incoming().ownerId == request.auth.uid
-        && incoming().orgId == request.auth.uid
+        && (incoming().orgId == request.auth.uid || incoming().orgId == 'PUBLIC_CORPUS')
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 

@@ -124,6 +124,68 @@ export async function saveUserRecentQueriesToFirestore(
   }
 }
 
+function mapFirestoreDocToRecord(
+  docKey: string,
+  data: Record<string, unknown>,
+  fallbackOwner = 'PUBLIC_CORPUS'
+): DocumentRecord {
+  const createdAtTs = data.createdAt as Timestamp | undefined;
+  const uploadedAt =
+    createdAtTs && typeof createdAtTs.toDate === 'function'
+      ? createdAtTs.toDate().toISOString()
+      : new Date().toISOString();
+
+  return {
+    docId: String(data.docId || docKey),
+    ownerId: String(data.ownerId || fallbackOwner),
+    orgId: String(data.orgId || fallbackOwner),
+    docTitle: String(data.docTitle || 'Policy Document'),
+    fileName: String(data.fileName || 'policy.pdf'),
+    fileType: (data.fileType as DocumentRecord['fileType']) || 'PDF',
+    docType: (data.docType as DocumentRecord['docType']) || 'HEALTH_POLICY',
+    defaultCategory:
+      (data.defaultCategory as DocumentRecord['defaultCategory']) ||
+      'Outpatient/Inpatient Limits',
+    planTier: String(data.planTier || 'ALL TIERS'),
+    chunkCount: Number(data.chunkCount ?? 0),
+    pageCount: Number(data.pageCount ?? 0),
+    charCount: Number(data.charCount ?? 0),
+    status: (data.status as DocumentRecord['status']) || 'INDEXED',
+    qdrantSync: (data.qdrantSync as DocumentRecord['qdrantSync']) || 'LOCAL_ONLY',
+    qdrantMessage:
+      typeof data.qdrantMessage === 'string' ? data.qdrantMessage : undefined,
+    errorMessage:
+      typeof data.errorMessage === 'string' ? data.errorMessage : undefined,
+    isBuiltIn: false,
+    uploadedAt,
+    processingMs: Number(data.processingMs ?? 0),
+    stagesCompleted: Array.isArray(data.stagesCompleted)
+      ? (data.stagesCompleted as DocumentRecord['stagesCompleted'])
+      : [],
+  };
+}
+
+export async function listSharedDocumentsFromFirestore(): Promise<DocumentRecord[]> {
+  const colPath = 'documents';
+  try {
+    const q = query(
+      collection(db, colPath),
+      where('orgId', '==', 'PUBLIC_CORPUS'),
+      limit(50)
+    );
+    const snap = await getDocs(q);
+    const records: DocumentRecord[] = [];
+    snap.forEach((d) => {
+      records.push(
+        mapFirestoreDocToRecord(d.id, d.data() as Record<string, unknown>, 'PUBLIC_CORPUS')
+      );
+    });
+    return records.sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, colPath);
+  }
+}
+
 export async function listUserDocumentsFromFirestore(
   uid: string
 ): Promise<DocumentRecord[]> {
@@ -137,41 +199,7 @@ export async function listUserDocumentsFromFirestore(
     const snap = await getDocs(q);
     const records: DocumentRecord[] = [];
     snap.forEach((d) => {
-      const data = d.data() as Record<string, unknown>;
-      const createdAtTs = data.createdAt as Timestamp | undefined;
-      const uploadedAt =
-        createdAtTs && typeof createdAtTs.toDate === 'function'
-          ? createdAtTs.toDate().toISOString()
-          : new Date().toISOString();
-
-      records.push({
-        docId: String(data.docId || d.id),
-        ownerId: String(data.ownerId || uid),
-        orgId: String(data.orgId || uid),
-        docTitle: String(data.docTitle || 'Policy Document'),
-        fileName: String(data.fileName || 'policy.pdf'),
-        fileType: (data.fileType as DocumentRecord['fileType']) || 'PDF',
-        docType: (data.docType as DocumentRecord['docType']) || 'HEALTH_POLICY',
-        defaultCategory:
-          (data.defaultCategory as DocumentRecord['defaultCategory']) ||
-          'Outpatient/Inpatient Limits',
-        planTier: String(data.planTier || 'ALL TIERS'),
-        chunkCount: Number(data.chunkCount ?? 0),
-        pageCount: Number(data.pageCount ?? 0),
-        charCount: Number(data.charCount ?? 0),
-        status: (data.status as DocumentRecord['status']) || 'INDEXED',
-        qdrantSync: (data.qdrantSync as DocumentRecord['qdrantSync']) || 'LOCAL_ONLY',
-        qdrantMessage:
-          typeof data.qdrantMessage === 'string' ? data.qdrantMessage : undefined,
-        errorMessage:
-          typeof data.errorMessage === 'string' ? data.errorMessage : undefined,
-        isBuiltIn: false,
-        uploadedAt,
-        processingMs: Number(data.processingMs ?? 0),
-        stagesCompleted: Array.isArray(data.stagesCompleted)
-          ? (data.stagesCompleted as DocumentRecord['stagesCompleted'])
-          : [],
-      });
+      records.push(mapFirestoreDocToRecord(d.id, d.data() as Record<string, unknown>, uid));
     });
 
     return records.sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt));
@@ -199,10 +227,12 @@ export async function saveDocumentRecordToFirestore(
   try {
     const existing = await getDoc(ref);
     if (!existing.exists()) {
+      const resolvedOrgId =
+        record.orgId === 'PUBLIC_CORPUS' ? 'PUBLIC_CORPUS' : uid;
       const payload: Record<string, unknown> = {
         docId,
         ownerId: uid,
-        orgId: uid,
+        orgId: resolvedOrgId,
         docTitle: record.docTitle.slice(0, 200) || 'Policy Document',
         fileName: record.fileName.slice(0, 220) || 'policy.txt',
         fileType: record.fileType,

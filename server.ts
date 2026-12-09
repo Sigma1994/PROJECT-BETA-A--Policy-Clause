@@ -11,7 +11,7 @@ dotenv.config({ quiet: true });
 if (fs.existsSync(path.resolve(process.cwd(), '.env.local'))) {
   dotenv.config({ path: path.resolve(process.cwd(), '.env.local'), override: false, quiet: true });
 }
-import { requireAuth, type AuthRequest } from './src/middleware/auth.js';
+import { optionalAuth, requireAuth, type AuthRequest } from './src/middleware/auth.js';
 import {
   getCachedJson,
   getCorpusVersion,
@@ -20,6 +20,7 @@ import {
 import { EVAL_BENCHMARK_DATASET, POLICY_CORPUS } from './src/server/policyCorpus.js';
 import {
   getAllIndexedChunks,
+  PUBLIC_CORPUS_ORG,
   retrieveChunks,
   retrieveMultiQueryChunks,
   runBenchmarkSuite,
@@ -165,12 +166,12 @@ const uploadMiddleware = multer({
 
 const searchLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 60,
+  max: (req) => ((req as AuthRequest).user ? 60 : 25),
   standardHeaders: true,
   legacyHeaders: false,
-  validate: { xForwardedForHeader: false },
-  keyGenerator: (req) => (req as AuthRequest).user?.uid || 'anon',
-  message: { error: 'Search rate limit exceeded (60/min). Please retry shortly.' },
+  validate: { xForwardedForHeader: false, ip: false },
+  keyGenerator: (req) => (req as AuthRequest).user?.uid || `public:${req.ip || 'anon'}`,
+  message: { error: 'Search rate limit exceeded. Please retry shortly.' },
 });
 
 const uploadLimiter = rateLimit({
@@ -191,7 +192,7 @@ async function createApp() {
   // -----------------------------------------------------------------------
   // GET /api/qdrant-status
   // -----------------------------------------------------------------------
-  app.get('/api/qdrant-status', requireAuth, async (req: AuthRequest, res: Response) => {
+  app.get('/api/qdrant-status', optionalAuth, async (req: AuthRequest, res: Response) => {
     const probe = req.query.probe === 'true';
     const payload = await checkQdrantStatus(probe);
     return res.json(payload);
@@ -200,14 +201,14 @@ async function createApp() {
   // -----------------------------------------------------------------------
   // Document Processing & Qdrant Vector Index Management (Org-Isolated)
   // -----------------------------------------------------------------------
-  app.get('/api/documents', requireAuth, async (req: AuthRequest, res: Response) => {
-    const orgId = req.user?.orgId || req.user!.uid;
+  app.get('/api/documents', optionalAuth, async (req: AuthRequest, res: Response) => {
+    const orgId = req.user ? req.user.orgId || req.user.uid : PUBLIC_CORPUS_ORG;
     const data = await listDocumentsWithCounts(orgId);
     return res.json(data);
   });
 
-  app.get('/api/documents/:docId', requireAuth, async (req: AuthRequest, res: Response) => {
-    const orgId = req.user?.orgId || req.user!.uid;
+  app.get('/api/documents/:docId', optionalAuth, async (req: AuthRequest, res: Response) => {
+    const orgId = req.user ? req.user.orgId || req.user.uid : PUBLIC_CORPUS_ORG;
     const detail = await getDocumentDetail(String(req.params.docId || ''), orgId);
     if (!detail) {
       return res.status(404).json({ error: 'Document not found.' });
@@ -223,7 +224,9 @@ async function createApp() {
     async (req: AuthRequest, res: Response) => {
       try {
         const ownerId = req.user!.uid;
-        const orgId = req.user?.orgId || ownerId;
+        // Uploaded documents are shared across the entire RAG pipeline for all users & reviewers,
+        // while ownerId records who uploaded the file for deletion permissions.
+        const orgId = PUBLIC_CORPUS_ORG;
         const body = (req.body ?? {}) as Record<string, unknown>;
         const uploadedFile = req.file;
 
@@ -305,11 +308,14 @@ async function createApp() {
 
   app.delete('/api/documents/:docId', requireAuth, async (req: AuthRequest, res: Response) => {
     const docId = String(req.params.docId || '').trim();
-    const orgId = req.user?.orgId || req.user!.uid;
+    const actorUid = req.user!.uid;
+    const isAdmin =
+      req.user?.token?.email_verified === true &&
+      req.user?.email?.toLowerCase() === 'davey.king254@gmail.com';
     if (!docId) {
       return res.status(400).json({ error: 'Document ID is required.' });
     }
-    const result = await deleteDocumentById(docId, orgId);
+    const result = await deleteDocumentById(docId, actorUid, isAdmin);
     if (result.forbidden) {
       return res.status(403).json({ error: result.qdrantMessage });
     }
@@ -339,12 +345,12 @@ async function createApp() {
   });
 
   // -----------------------------------------------------------------------
-  // POST /api/search (Org-Isolated + Redis/Memory Cached + Direct Qdrant)
+  // POST /api/search (Org-Isolated + Public Showcase + Redis/Memory Cached)
   // -----------------------------------------------------------------------
-  app.post('/api/search', requireAuth, searchLimiter, async (req: AuthRequest, res: Response) => {
+  app.post('/api/search', optionalAuth, searchLimiter, async (req: AuthRequest, res: Response) => {
     const startMs = performance.now();
     try {
-      const orgId = req.user?.orgId || req.user!.uid;
+      const orgId = req.user ? req.user.orgId || req.user.uid : PUBLIC_CORPUS_ORG;
       const body = (req.body ?? {}) as Record<string, unknown>;
       const query = typeof body.query === 'string' ? body.query.trim() : '';
       const rawCategory =
@@ -372,7 +378,10 @@ async function createApp() {
       const docTypeFilter = rawDocType as DocTypeFilter;
       const mode = rawMode as RetrievalMode;
 
-      const corpusVersion = await getCorpusVersion(orgId);
+      const publicCorpusVersion = await getCorpusVersion(PUBLIC_CORPUS_ORG);
+      const tenantCorpusVersion =
+        orgId === PUBLIC_CORPUS_ORG ? publicCorpusVersion : await getCorpusVersion(orgId);
+      const corpusVersion = `${publicCorpusVersion}:${tenantCorpusVersion}`;
       const queryHash = crypto
         .createHash('sha256')
         .update(`${orgId}:${corpusVersion}:${mode}:${docTypeFilter}:${categoryFilter}:${query}`)
@@ -556,7 +565,7 @@ async function createApp() {
   // -----------------------------------------------------------------------
   // POST /api/run-eval
   // -----------------------------------------------------------------------
-  app.post('/api/run-eval', requireAuth, async (req: AuthRequest, res: Response) => {
+  app.post('/api/run-eval', optionalAuth, searchLimiter, async (req: AuthRequest, res: Response) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const includeDiagnostics = body.includeDiagnostics !== false;

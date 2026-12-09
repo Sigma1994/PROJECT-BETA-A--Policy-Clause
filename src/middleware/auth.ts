@@ -56,3 +56,51 @@ export const requireAuth = async (
     });
   }
 };
+
+export const optionalAuth = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) {
+    return next();
+  }
+
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({
+      error: 'Invalid Authorization header format.',
+      code: 'INVALID_TOKEN',
+    });
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    return res.status(401).json({
+      error: 'Authentication header missing Bearer token.',
+      code: 'INVALID_TOKEN',
+    });
+  }
+
+  try {
+    const decodedToken = await adminAuth.verifyIdToken(token);
+    const customOrg =
+      typeof decodedToken.org_id === 'string' && decodedToken.org_id.trim()
+        ? decodedToken.org_id.trim()
+        : decodedToken.uid;
+
+    req.user = {
+      uid: decodedToken.uid,
+      email: decodedToken.email,
+      orgId: customOrg,
+      token: decodedToken,
+    };
+    return next();
+  } catch (err) {
+    console.error('Optional Firebase ID token verification failed:', err);
+    return res.status(401).json({
+      error: 'Invalid or expired authentication token. Please sign in again.',
+      code: 'INVALID_TOKEN',
+    });
+  }
+};

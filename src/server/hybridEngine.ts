@@ -228,7 +228,8 @@ export function removeDocumentChunksFromIndex(docId: string, orgId?: string): nu
   const before = ACTIVE_CHUNKS.length;
   ACTIVE_CHUNKS = ACTIVE_CHUNKS.filter((c) => {
     if (c.docId !== docId) return true;
-    if (orgId && (c.orgId ?? PUBLIC_CORPUS_ORG) !== orgId && (c.orgId ?? PUBLIC_CORPUS_ORG) !== PUBLIC_CORPUS_ORG) {
+    const chunkOrg = c.orgId ?? PUBLIC_CORPUS_ORG;
+    if (orgId && chunkOrg !== orgId) {
       return true;
     }
     return false;

@@ -11,7 +11,6 @@ import {
   Menu,
   Search,
   Server,
-  ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -85,7 +84,8 @@ const TOPIC_LABELS: Record<ClauseCategory, string> = {
 
 const getRecentStorageKey = (uid: string) =>
   `policyclause_recent_checks_v2_${uid}`;
-const ABOUT_STORAGE_KEY = 'policyclause_about_content_v1';
+const GUEST_RECENT_STORAGE_KEY = 'policyclause_recent_checks_guest_v1';
+const ABOUT_STORAGE_KEY = 'policyclause_about_content_v3';
 
 type InspectorTab = 'CHUNKS' | 'EVAL' | 'COLAB';
 
@@ -95,9 +95,10 @@ function AppShell() {
     authReady,
     signingIn,
     authError,
+    clearAuthError,
     signInWithGoogle,
     signOutUser,
-    getAuthHeaders,
+    getOptionalAuthHeaders,
   } = useAuth();
 
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('END_USER');
@@ -159,24 +160,31 @@ function AppShell() {
 
   const prevUidRef = useRef<string | null>(null);
 
-  // Load recent checks personalized to the active signed-in account and clear stale session state on account change
+  // Load recent checks personalized to the active Google account, or browser-local session history in public demo mode
   useEffect(() => {
     if (!authReady) return;
     if (!user) {
+      if (prevUidRef.current) {
+        setSearchResult(null);
+        setSearchError(null);
+        setPinnedChunks([]);
+        setActiveCitation(null);
+        setEvalData(null);
+        setEvalError(null);
+      }
       prevUidRef.current = null;
-      setRecentQueries([]);
-      setSearchResult(null);
-      setSearchError(null);
-      setSearchLoading(false);
-      setPinnedChunks([]);
-      setActiveCitation(null);
-      setEvalData(null);
-      setEvalError(null);
-      setQdrantStatus(null);
+      try {
+        const guestCached = localStorage.getItem(GUEST_RECENT_STORAGE_KEY);
+        setRecentQueries(
+          guestCached ? sanitizeRecentQueries(JSON.parse(guestCached)) : []
+        );
+      } catch {
+        setRecentQueries([]);
+      }
       return;
     }
 
-    if (prevUidRef.current && prevUidRef.current !== user.uid) {
+    if (prevUidRef.current !== user.uid) {
       setSearchResult(null);
       setSearchError(null);
       setPinnedChunks([]);
@@ -221,17 +229,24 @@ function AppShell() {
 
   const recordRecentQuery = useCallback(
     (q: string) => {
-      if (!user) return;
       const clean = q.trim().slice(0, 500);
       if (!clean) return;
       setRecentQueries((prev) => {
         const next = sanitizeRecentQueries([clean, ...prev]);
-        try {
-          localStorage.setItem(getRecentStorageKey(user.uid), JSON.stringify(next));
-        } catch {
-          // Ignore storage write errors
+        if (user) {
+          try {
+            localStorage.setItem(getRecentStorageKey(user.uid), JSON.stringify(next));
+          } catch {
+            // Ignore storage write errors
+          }
+          void saveUserRecentQueriesToFirestore(user, next).catch(() => {});
+        } else {
+          try {
+            localStorage.setItem(GUEST_RECENT_STORAGE_KEY, JSON.stringify(next));
+          } catch {
+            // Ignore storage write errors
+          }
         }
-        void saveUserRecentQueriesToFirestore(user, next).catch(() => {});
         return next;
       });
     },
@@ -240,10 +255,9 @@ function AppShell() {
 
   const fetchQdrantStatus = useCallback(
     async (probe = false) => {
-      if (!user) return;
       setProbingQdrant(true);
       try {
-        const headers = await getAuthHeaders();
+        const headers = await getOptionalAuthHeaders();
         const res = await fetch(`/api/qdrant-status${probe ? '?probe=true' : ''}`, {
           headers,
         });
@@ -257,7 +271,7 @@ function AppShell() {
         setProbingQdrant(false);
       }
     },
-    [user, getAuthHeaders]
+    [getOptionalAuthHeaders]
   );
 
   const executeSearch = useCallback(
@@ -267,7 +281,6 @@ function AppShell() {
       cat: ClauseCategory,
       m: RetrievalMode
     ) => {
-      if (!user) return;
       const trimmed = q.trim();
       if (!trimmed) return;
 
@@ -276,7 +289,7 @@ function AppShell() {
       setActiveCitation(null);
 
       try {
-        const authHeaders = await getAuthHeaders();
+        const authHeaders = await getOptionalAuthHeaders();
         const res = await fetch('/api/search', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -308,13 +321,12 @@ function AppShell() {
         setSearchLoading(false);
       }
     },
-    [user, getAuthHeaders]
+    [getOptionalAuthHeaders]
   );
 
   const fetchDocumentsSummary = useCallback(async () => {
-    if (!user) return;
     try {
-      const headers = await getAuthHeaders();
+      const headers = await getOptionalAuthHeaders();
       const res = await fetch('/api/documents', { headers });
       if (res.ok) {
         const data = (await res.json()) as DocumentsListResponse;
@@ -324,16 +336,16 @@ function AppShell() {
     } catch {
       // Ignore transient document summary errors
     }
-  }, [user, getAuthHeaders]);
+  }, [getOptionalAuthHeaders]);
 
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (!authReady) return;
     void fetchQdrantStatus(false);
     void fetchDocumentsSummary();
   }, [authReady, user, fetchQdrantStatus, fetchDocumentsSummary]);
 
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (!authReady) return;
     void executeSearch(submittedQuery, docTypeFilter, categoryFilter, mode);
   }, [authReady, user, submittedQuery, docTypeFilter, categoryFilter, mode, executeSearch]);
 
@@ -423,11 +435,10 @@ function AppShell() {
     includeFaithfulness: boolean,
     customDataset?: EvalQueryPair[]
   ) => {
-    if (!user) return;
     setEvalLoading(true);
     setEvalError(null);
     try {
-      const authHeaders = await getAuthHeaders();
+      const authHeaders = await getOptionalAuthHeaders();
       const res = await fetch('/api/run-eval', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -455,79 +466,8 @@ function AppShell() {
   const activeSamples =
     workspaceView === 'END_USER' ? END_USER_SAMPLES : DEV_SAMPLES;
 
-  if (!authReady) {
-    return (
-      <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
-        <div className="bg-slate-950 text-slate-200 text-[11px] py-1.5 px-4 text-center border-b border-slate-800">
-          Independent Production Blueprint — Hybrid Retrieval &amp; Recall Evaluation System
-          (60% AI Studio / 40% Qdrant Cloud &amp; Colab Eval | Public/Synthetic Policy Corpus)
-        </div>
-        <div className="flex-1 flex items-center justify-center p-6">
-          <div className="text-xs text-slate-500">Initializing secure session...</div>
-        </div>
-      </div>
-    );
-  }
-
-  if (!user) {
-    return (
-      <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
-        <div className="bg-slate-950 text-slate-200 text-[11px] py-1.5 px-4 text-center border-b border-slate-800">
-          Independent Production Blueprint — Hybrid Retrieval &amp; Recall Evaluation System
-          (60% AI Studio / 40% Qdrant Cloud &amp; Colab Eval | Public/Synthetic Policy Corpus)
-        </div>
-        <div className="flex-1 flex items-center justify-center p-6">
-          <div className="max-w-md w-full bg-white border border-[#E2E8F0] rounded-lg p-7 space-y-5">
-            <div className="flex items-start gap-3">
-              <div className="p-2 rounded-md bg-indigo-50 text-[#4F46E5] border border-indigo-100 shrink-0">
-                <ShieldCheck className="w-5 h-5" />
-              </div>
-              <div>
-                <h1 className="text-base font-semibold text-[#0F172A]">
-                  PolicyClause Hybrid RAG Workbench
-                </h1>
-                <p className="mt-1 text-xs text-slate-600 leading-relaxed">
-                  Sign in with Google to access multi-tenant claims search, streaming PDF
-                  ingestion, Firestore document history, and org-isolated Qdrant vectors.
-                </p>
-              </div>
-            </div>
-
-            {authError && (
-              <div className="rounded-md border border-amber-300 bg-[#FEF3C7] px-3.5 py-2.5 text-xs text-amber-950">
-                {authError}
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => void signInWithGoogle()}
-              disabled={signingIn}
-              className="w-full h-10 inline-flex items-center justify-center gap-2 px-4 text-xs sm:text-sm font-medium rounded-md bg-[#4F46E5] text-white hover:bg-indigo-700 disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              <LogIn className="w-4 h-4" />
-              <span>{signingIn ? 'Signing in...' : 'Sign in with Google'}</span>
-            </button>
-
-            <div className="pt-3 border-t border-slate-100 text-[11px] text-slate-500 leading-relaxed">
-              Every uploaded policy PDF and Qdrant point is tagged with your organization
-              identity (<span className="font-mono">org_id</span>) and enforced on every
-              search and delete query.
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
-      {/* Persistent Positioning Banner */}
-      <div className="bg-slate-950 text-slate-200 text-[11px] py-1.5 px-4 text-center border-b border-slate-800">
-        Independent Production Blueprint — Hybrid Retrieval &amp; Recall Evaluation System
-        (60% AI Studio / 40% Qdrant Cloud &amp; Colab Eval | Public/Synthetic Policy Corpus)
-      </div>
-
       {/* Three-Pane Enterprise Shell */}
       <div className="flex-1 flex min-w-0">
         {/* Left Navigation & Scope Rail */}
@@ -544,16 +484,28 @@ function AppShell() {
           countsByDocType={countsByDocType}
           recentQueries={recentQueries}
           activeQuery={submittedQuery}
-          accountLabel={user.displayName || user.email || undefined}
+          accountLabel={
+            user
+              ? user.displayName || user.email || undefined
+              : 'Public Reviewer Session'
+          }
           onSelectRecent={handleSelectPrompt}
           onClearRecent={() => {
             setRecentQueries([]);
-            try {
-              localStorage.removeItem(getRecentStorageKey(user.uid));
-            } catch {
-              // Ignore
+            if (user) {
+              try {
+                localStorage.removeItem(getRecentStorageKey(user.uid));
+              } catch {
+                // Ignore
+              }
+              void saveUserRecentQueriesToFirestore(user, []).catch(() => {});
+            } else {
+              try {
+                localStorage.removeItem(GUEST_RECENT_STORAGE_KEY);
+              } catch {
+                // Ignore
+              }
             }
-            void saveUserRecentQueriesToFirestore(user, []).catch(() => {});
           }}
           mobileOpen={mobileNavOpen}
           onCloseMobile={() => setMobileNavOpen(false)}
@@ -657,22 +609,54 @@ function AppShell() {
                 </button>
               )}
 
-              <div className="hidden md:flex items-center gap-2 pl-2 border-l border-slate-200 text-xs text-slate-600">
-                <span className="max-w-[140px] truncate font-medium text-[#0F172A]" title={user.email || undefined}>
-                  {user.displayName || user.email || 'Signed In'}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void signOutUser()}
-                  title="Sign out"
-                  className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50 hover:text-[#0F172A] cursor-pointer"
-                >
-                  <LogOut className="w-3 h-3" />
-                  <span>Sign Out</span>
-                </button>
+              <div className="flex items-center gap-2 pl-2 border-l border-slate-200 text-xs text-slate-600">
+                {user ? (
+                  <>
+                    <span
+                      className="hidden md:inline max-w-[140px] truncate font-medium text-[#0F172A]"
+                      title={user.email || undefined}
+                    >
+                      {user.displayName || user.email || 'Signed In'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void signOutUser()}
+                      title="Sign out"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50 hover:text-[#0F172A] whitespace-nowrap cursor-pointer"
+                    >
+                      <LogOut className="w-3 h-3" />
+                      <span>Sign Out</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void signInWithGoogle()}
+                    disabled={signingIn || !authReady}
+                    title="Sign in with Google to upload private documents & sync history"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#4F46E5] text-white hover:bg-indigo-700 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <LogIn className="w-3.5 h-3.5" />
+                    <span>{signingIn ? 'Signing in...' : 'Sign in with Google'}</span>
+                  </button>
+                )}
               </div>
             </div>
           </header>
+
+          {authError && !user && (
+            <div className="bg-[#FEF3C7] border-b border-amber-300 px-4 sm:px-6 py-2 flex items-center justify-between gap-3 text-xs text-amber-950">
+              <span>{authError}</span>
+              <button
+                type="button"
+                onClick={clearAuthError}
+                aria-label="Dismiss sign-in notice"
+                className="p-1 text-amber-800 hover:text-amber-950 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Command Search Bar Strip (Shown on Claims Desk & Engineering Lab) */}
           {workspaceView !== 'ABOUT' && workspaceView !== 'DOCUMENTS' && (

@@ -49,7 +49,7 @@
     },
     "PolicyDocumentRecord": {
       "title": "PolicyDocumentRecord",
-      "description": "Persistent policy document metadata, processing stages, and Qdrant sync status owned by an organization/user.",
+      "description": "Persistent policy document metadata, processing stages, and Qdrant sync status shared in the RAG corpus (PUBLIC_CORPUS) or scoped to an org, owned by the uploading user.",
       "type": "object",
       "properties": {
         "docId": {
@@ -171,7 +171,7 @@
       "schema": {
         "$ref": "#/entities/PolicyDocumentRecord"
       },
-      "description": "Persistent uploaded policy documents owned by authenticated users/orgs."
+      "description": "Persistent uploaded policy documents shared across the RAG corpus (PUBLIC_CORPUS) or scoped to an org, managed by their uploader."
     }
   }
 }

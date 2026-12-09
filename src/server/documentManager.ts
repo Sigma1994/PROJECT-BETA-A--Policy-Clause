@@ -426,7 +426,8 @@ async function processQueuedDocumentJob(input: PdfIngestionJobPayload): Promise<
       finalRec.processingMs = Math.max(1, Math.round(performance.now() - t0));
     }
     appendStage(docId, 'INDEXED', 'Processing complete', qMsg);
-    await bumpCorpusVersion(orgId);
+    await bumpCorpusVersion(PUBLIC_CORPUS_ORG);
+    if (orgId !== PUBLIC_CORPUS_ORG) await bumpCorpusVersion(orgId);
   } catch (err) {
     const msg =
       err instanceof Error ? err.message : 'Document processing failed unexpectedly.';
@@ -436,7 +437,8 @@ async function processQueuedDocumentJob(input: PdfIngestionJobPayload): Promise<
       failRec.processingMs = Math.max(1, Math.round(performance.now() - t0));
     }
     appendStage(docId, 'FAILED', 'Processing failed', msg);
-    await bumpCorpusVersion(orgId);
+    await bumpCorpusVersion(PUBLIC_CORPUS_ORG);
+    if (orgId !== PUBLIC_CORPUS_ORG) await bumpCorpusVersion(orgId);
   }
 }
 
@@ -624,7 +626,8 @@ export async function getDocumentDetail(
 
 export async function deleteDocumentById(
   docId: string,
-  orgId: string
+  actorUid: string,
+  isAdmin = false
 ): Promise<{
   deleted: boolean;
   forbidden?: boolean;
@@ -632,37 +635,44 @@ export async function deleteDocumentById(
   qdrantMessage: string;
 }> {
   if (!DOCUMENTS_MAP.has(docId)) {
-    await hydrateDocumentsFromQdrantForTenant(orgId);
+    await hydrateDocumentsFromQdrantForTenant(actorUid);
   }
   const doc = DOCUMENTS_MAP.get(docId);
   if (!doc) {
     return { deleted: false, removedChunks: 0, qdrantMessage: 'Document not found.' };
   }
   const docOrg = doc.orgId ?? PUBLIC_CORPUS_ORG;
-  if (docOrg !== orgId && docOrg !== PUBLIC_CORPUS_ORG) {
-    return {
-      deleted: false,
-      forbidden: true,
-      removedChunks: 0,
-      qdrantMessage: 'Access denied for this organization document.',
-    };
-  }
+  const docOwner = doc.ownerId ?? PUBLIC_CORPUS_ORG;
   if (doc.isBuiltIn) {
     return {
       deleted: false,
       forbidden: true,
       removedChunks: 0,
-      qdrantMessage: 'Shared built-in corpus handbooks cannot be deleted.',
+      qdrantMessage: 'Built-in policy handbooks cannot be deleted.',
+    };
+  }
+  if (!isAdmin && (docOwner === PUBLIC_CORPUS_ORG || docOwner !== actorUid)) {
+    return {
+      deleted: false,
+      forbidden: true,
+      removedChunks: 0,
+      qdrantMessage:
+        docOwner === PUBLIC_CORPUS_ORG
+          ? 'Pre-seeded shared corpus documents cannot be deleted.'
+          : 'Only the user who uploaded this shared document (or an admin) can delete it.',
     };
   }
 
-  const removedChunks = removeDocumentChunksFromIndex(docId, orgId);
+  const removedChunks = removeDocumentChunksFromIndex(docId, docOrg);
   DOCUMENTS_MAP.delete(docId);
-  await bumpCorpusVersion(orgId);
+  await bumpCorpusVersion(PUBLIC_CORPUS_ORG);
+  if (docOrg !== PUBLIC_CORPUS_ORG) {
+    await bumpCorpusVersion(docOrg);
+  }
 
   let qdrantMessage = 'Removed from local hybrid vector store.';
   try {
-    const qRes = await deleteDocumentFromQdrant(docId, orgId);
+    const qRes = await deleteDocumentFromQdrant(docId, docOrg);
     qdrantMessage = qRes.message;
   } catch (err) {
     qdrantMessage =

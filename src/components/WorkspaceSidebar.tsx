@@ -322,14 +322,23 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             )}
           </div>
           {accountLabel && (
-            <div className="px-2 mb-1.5 text-[10px] text-slate-500 truncate" title={`Synced to ${accountLabel}`}>
-              Saved for {accountLabel}
+            <div
+              className="px-2 mb-1.5 text-[10px] text-slate-500 truncate"
+              title={
+                accountLabel === 'Public Reviewer Session'
+                  ? 'Saved in browser session (sign in with Google to sync to your account)'
+                  : `Synced to ${accountLabel}`
+              }
+            >
+              {accountLabel === 'Public Reviewer Session'
+                ? 'Browser session history'
+                : `Saved for ${accountLabel}`}
             </div>
           )}
 
           {recentQueries.length === 0 ? (
             <p className="px-3 text-[11px] text-slate-500">
-              Checks you run while signed in will appear here.
+              Checks you run will appear here.
             </p>
           ) : (
             <div className="space-y-0.5">
