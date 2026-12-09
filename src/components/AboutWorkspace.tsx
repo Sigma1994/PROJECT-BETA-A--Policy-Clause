@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
+  ClipboardCheck,
   Compass,
   Cpu,
   Database,
@@ -42,6 +43,13 @@ import {
   SUMMARY_OVERVIEW,
   SUMMARY_TECH_STACK,
 } from '../utils/generateAboutSummaryPdf';
+import {
+  downloadTestSheetPdf,
+  getTestSheetTotalCount,
+  TEST_SHEET_HEADER,
+  TEST_SHEET_INTRO,
+  TEST_SHEET_SECTIONS,
+} from '../utils/generateTestSheetPdf';
 
 export interface AboutCustomContent {
   headline: string;
@@ -221,22 +229,35 @@ export const AboutWorkspace: React.FC<AboutWorkspaceProps> = ({
   const [draft, setDraft] = useState<AboutCustomContent>(aboutContent);
   const [summaryModalOpen, setSummaryModalOpen] = useState(false);
   const [downloadNote, setDownloadNote] = useState<string | null>(null);
+  const [testSheetModalOpen, setTestSheetModalOpen] = useState(false);
+  const [testDownloadNote, setTestDownloadNote] = useState<string | null>(null);
 
   const summaryWordCount = getExecutiveSummaryWordCount();
+  const totalTestSheetCount = getTestSheetTotalCount();
 
   useEffect(() => {
-    if (!summaryModalOpen) return;
+    if (!summaryModalOpen && !testSheetModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSummaryModalOpen(false);
+      if (e.key === 'Escape') {
+        setSummaryModalOpen(false);
+        setTestSheetModalOpen(false);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [summaryModalOpen]);
+  }, [summaryModalOpen, testSheetModalOpen]);
 
   const handleDownloadPdf = () => {
     const { fileName, pageCount, wordCount } = downloadExecutiveSummaryPdf();
     setDownloadNote(
       `Downloaded ${fileName} (${pageCount} page, ${wordCount} words).`
+    );
+  };
+
+  const handleDownloadTestSheetPdf = () => {
+    const { fileName, pageCount, totalTests } = downloadTestSheetPdf();
+    setTestDownloadNote(
+      `Downloaded ${fileName} (${pageCount} page, ${totalTests} verification checks).`
     );
   };
 
@@ -888,8 +909,8 @@ export const AboutWorkspace: React.FC<AboutWorkspaceProps> = ({
         </section>
       </aside>
 
-      {/* End of About Section: Interactive 1-Page Executive Summary CTA */}
-      <div className="xl:col-span-12 border-t border-[#E2E8F0] bg-white px-5 sm:px-6 py-5">
+      {/* End of About Section: Interactive 1-Page Executive Summary & QA Test Sheet CTAs */}
+      <div className="xl:col-span-12 border-t border-[#E2E8F0] bg-white px-5 sm:px-6 py-5 space-y-4">
         <section className="rounded-lg border border-indigo-200 bg-gradient-to-r from-[#0F172A] via-slate-900 to-indigo-950 text-white p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xs">
           <div className="flex items-start gap-3.5 max-w-[68ch]">
             <div className="w-10 h-10 rounded-lg bg-[#4F46E5] text-white flex items-center justify-center shrink-0 mt-0.5">
@@ -925,6 +946,44 @@ export const AboutWorkspace: React.FC<AboutWorkspaceProps> = ({
             >
               <FileText className="w-4 h-4" />
               <span>View 1-Page Summary &amp; Download PDF</span>
+            </button>
+          </div>
+        </section>
+
+        <section className="rounded-lg border border-emerald-200 bg-gradient-to-r from-[#0F172A] via-slate-900 to-emerald-950 text-white p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xs">
+          <div className="flex items-start gap-3.5 max-w-[68ch]">
+            <div className="w-10 h-10 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0 mt-0.5">
+              <ClipboardCheck className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-emerald-200">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="tabular-nums">
+                  1 Page · {totalTestSheetCount} Suggested Tests · Claims, Security, Benchmark &amp; UI QA
+                </span>
+              </div>
+              <h3 className="text-base font-semibold text-white">
+                Complete QA &amp; Reviewer Test Sheet (All Suggested Tests)
+              </h3>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Open a formatted checklist of every recommended test across Claims Desk
+                grounding prompts, shared RAG &amp; Google auth boundaries, the 30-query
+                Recall@K suite, PDF TOC filtering, and build checks with one-click PDF export.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setTestDownloadNote(null);
+                setTestSheetModalOpen(true);
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-md bg-emerald-600 text-white hover:bg-emerald-500 transition-colors whitespace-nowrap cursor-pointer shadow-xs"
+            >
+              <ClipboardCheck className="w-4 h-4" />
+              <span>View Test Sheet &amp; Download PDF</span>
             </button>
           </div>
         </section>
@@ -1115,6 +1174,172 @@ export const AboutWorkspace: React.FC<AboutWorkspaceProps> = ({
                     <span>
                       One-Page Architecture &amp; AI Summary · Ready for Reviewer &amp;
                       Engineering Evaluation
+                    </span>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Colorful 1-Page QA & Reviewer Test Sheet Popup Modal */}
+      {testSheetModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-[2px] flex items-center justify-center p-4 sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="test-sheet-modal-title"
+          onClick={() => setTestSheetModalOpen(false)}
+        >
+          <div
+            className="bg-[#F8FAFC] border border-slate-200 rounded-xl shadow-2xl max-w-5xl w-full max-h-[92vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal Top Action Bar */}
+            <div className="bg-white border-b border-slate-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-7 h-7 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center">
+                  <ClipboardCheck className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2
+                    id="test-sheet-modal-title"
+                    className="text-sm font-semibold text-[#0F172A]"
+                  >
+                    QA &amp; Reviewer Test Sheet Preview
+                  </h2>
+                  <p className="text-[11px] text-slate-500 tabular-nums">
+                    {totalTestSheetCount} verification checks · Formatted for 1 A4 PDF page
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadTestSheetPdf}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-emerald-600 text-white hover:bg-emerald-700 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download Test Sheet PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTestSheetModalOpen(false)}
+                  aria-label="Close test sheet popup"
+                  className="p-2 rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {testDownloadNote && (
+              <div className="bg-emerald-50 border-b border-emerald-200 px-5 py-2 text-xs text-emerald-800 flex items-center gap-2 shrink-0">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span>{testDownloadNote}</span>
+              </div>
+            )}
+
+            {/* Scrollable Formatted Test Sheet Preview */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+              <article className="bg-white border border-slate-200 rounded-lg overflow-hidden shadow-sm">
+                {/* Dark Navy + Indigo + Emerald Hero Banner */}
+                <div className="relative bg-[#0F172A] text-white px-6 py-5 border-b-[3px] border-emerald-500">
+                  <div
+                    className="absolute inset-y-0 left-0 w-1.5 bg-[#4F46E5]"
+                    aria-hidden="true"
+                  />
+                  <h3 className="text-lg font-bold tracking-tight">
+                    {TEST_SHEET_HEADER.title}
+                  </h3>
+                  <p className="mt-1 text-xs text-indigo-200">
+                    {TEST_SHEET_HEADER.subtitle}
+                  </p>
+                  <p className="mt-2 text-[11px] text-slate-400">
+                    {TEST_SHEET_HEADER.meta}
+                  </p>
+                </div>
+
+                <div className="p-5 sm:p-6 space-y-4 bg-[#F8FAFC]/60">
+                  {/* Intro Callout */}
+                  <div className="relative rounded-lg border border-indigo-200 bg-indigo-50/90 p-3.5 pl-5 overflow-hidden">
+                    <div
+                      className="absolute inset-y-0 left-0 w-1 bg-[#4F46E5]"
+                      aria-hidden="true"
+                    />
+                    <p className="text-xs leading-relaxed text-slate-800">
+                      {TEST_SHEET_INTRO}
+                    </p>
+                  </div>
+
+                  {/* Color-Coded Test Sections */}
+                  <div className="space-y-4">
+                    {TEST_SHEET_SECTIONS.map((sec) => (
+                      <section
+                        key={sec.title}
+                        className={`relative rounded-lg border bg-white overflow-hidden ${sec.borderClass}`}
+                      >
+                        <div
+                          className={`absolute inset-y-0 left-0 w-1 ${sec.accentClass}`}
+                          aria-hidden="true"
+                        />
+                        <div
+                          className={`px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 ${sec.borderClass} ${sec.badgeClass}`}
+                        >
+                          <h4 className={`text-xs font-bold ${sec.titleClass}`}>
+                            {sec.title}
+                          </h4>
+                          <span className="text-[11px] text-slate-600">
+                            {sec.subtitle}
+                          </span>
+                        </div>
+
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead>
+                              <tr className="border-b border-slate-100 bg-slate-50/70 text-[10px] font-semibold text-slate-500 uppercase tracking-wide">
+                                <th className="py-2 pl-4 pr-2 w-14">ID</th>
+                                <th className="py-2 px-2.5 w-44">Test Case</th>
+                                <th className="py-2 px-2.5">How to Test / Prompt</th>
+                                <th className="py-2 pl-2.5 pr-4">Expected Pass Criteria</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {sec.items.map((item) => (
+                                <tr
+                                  key={item.id}
+                                  className="align-top hover:bg-slate-50/60"
+                                >
+                                  <td className="py-2.5 pl-4 pr-2 font-mono font-bold tabular-nums text-[11px] whitespace-nowrap">
+                                    <span className={sec.titleClass}>{item.id}</span>
+                                  </td>
+                                  <td className="py-2.5 px-2.5 font-semibold text-[#0F172A]">
+                                    {item.testCase}
+                                  </td>
+                                  <td className="py-2.5 px-2.5 text-slate-700 leading-relaxed">
+                                    {item.howToRun}
+                                  </td>
+                                  <td className="py-2.5 pl-2.5 pr-4 text-slate-700 leading-relaxed">
+                                    {item.expectedResult}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </section>
+                    ))}
+                  </div>
+
+                  {/* Footer line */}
+                  <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                    <span className="font-semibold text-[#4F46E5]">
+                      Live URL: {LIVE_RENDER_URL}
+                    </span>
+                    <span className="tabular-nums">
+                      {totalTestSheetCount} End-to-End Verification Checks · Claims Desk,
+                      Security, Benchmark &amp; Build QA
                     </span>
                   </div>
                 </div>
